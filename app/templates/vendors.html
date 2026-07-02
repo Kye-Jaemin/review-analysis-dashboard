@@ -941,6 +941,26 @@ function _reasonSliceColors(isPositive, n) {
   return Array.from({length: n}, (_, i) => palette[i % palette.length]);
 }
 
+// Greedy word-wrap so the reason-chart tooltip (returns an array = one
+// Chart.js tooltip line per entry) doesn't render a single very wide
+// line for long causal-reason sentences.
+function _wrapText(text, maxLen) {
+  const words = (text || '').split(' ');
+  const lines = [];
+  let cur = '';
+  for (const w of words) {
+    const next = cur ? cur + ' ' + w : w;
+    if (cur && next.length > maxLen) {
+      lines.push(cur);
+      cur = w;
+    } else {
+      cur = next;
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines.length ? lines : [''];
+}
+
 function _renderResult(data, saved) {
   const reasons = data.reasons || [];
   const simple = data.simple_responses || {count: 0, examples: []};
@@ -983,7 +1003,6 @@ function _renderResult(data, saved) {
     chartWrap.classList.remove('hidden');
     const ctx = canvas.getContext('2d');
     const sliceColors = _reasonSliceColors(isPositive, reasons.length);
-    const reasonTotal = reasons.reduce((s, r) => s + (r.count || 0), 0);
     // API returns reasons sorted by count descending, so index+1 doubles
     // as the rank — same numbering the reason list below already uses.
     const rankedLabels = reasons.map((r, i) => `#${i + 1} ${r.reason}`);
@@ -1012,12 +1031,17 @@ function _renderResult(data, saved) {
             position: 'bottom',
             labels: { boxWidth: 10, boxHeight: 10, padding: 10, font: { size: 11 } },
           },
+          // Hover shows just the causal reason itself, large and
+          // unambiguous — count/percentage are already visible in the
+          // legend and the reason list below, so the tooltip's one job
+          // is "what is this slice about", not repeating numbers.
           tooltip: {
+            padding: 12,
+            bodyFont: { size: 15, weight: '600' },
+            displayColors: false,
             callbacks: {
-              label: ctx => {
-                const pct = reasonTotal ? (ctx.parsed / reasonTotal * 100).toFixed(1) : '0.0';
-                return `${ctx.label}: ${ctx.parsed} {% if lang == 'ko' %}건{% else %}reviews{% endif %} (${pct}%)`;
-              }
+              title: () => '',
+              label: ctx => _wrapText(reasons[ctx.dataIndex].reason, 20),
             }
           }
         }
