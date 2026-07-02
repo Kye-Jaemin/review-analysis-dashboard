@@ -926,18 +926,22 @@ async function loadSavedReasons(cardId) {
   }
 }
 
-// Per-slice shades of the polarity color (green family for strengths,
-// red family for weaknesses) so doughnut slices stay visually distinct
-// from each other while keeping the strength/weakness color language
-// intact. Darkest slice first (usually the biggest reason, since the
-// API returns reasons sorted by count descending).
+// Per-slice colors within the polarity family (green hues for strengths,
+// red hues for weaknesses) so pie slices stay visually distinct from
+// each other while keeping the strength/weakness color language intact.
+// Spreads HUE across the family range rather than just lightness — a
+// pure lightness gradient made neighboring slices blend together and
+// was hard to tell apart, especially for the smaller trailing slices.
 function _reasonSliceColors(isPositive, n) {
-  const hue = isPositive ? 142 : 0;
-  const sat = isPositive ? 55 : 72;
-  const span = 34; // lightness range covered across all slices
+  const hueStart = isPositive ? 100 : 330;   // yellow-green / pink-red
+  let hueEnd = isPositive ? 176 : 40;        // teal-green / orange-red
+  if (hueEnd < hueStart) hueEnd += 360;      // negative range wraps through 0°
+  const sat = isPositive ? 62 : 72;
+  const light = isPositive ? 42 : 50;
   return Array.from({length: n}, (_, i) => {
-    const l = 34 + (n > 1 ? i * (span / (n - 1)) : 0);
-    return `hsl(${hue}, ${sat}%, ${Math.round(l)}%)`;
+    const t = n > 1 ? i / (n - 1) : 0;
+    const hue = Math.round((hueStart + (hueEnd - hueStart) * t) % 360);
+    return `hsl(${hue}, ${sat}%, ${light}%)`;
   });
 }
 
@@ -972,9 +976,10 @@ function _renderResult(data, saved) {
   // defined` whenever the chart branch is skipped.
   const isPositive = data.band === 'positive';
 
-  // Chart — doughnut, one slice per reason. Hidden when there are no
-  // causal reasons (i.e. every review was outcome-only), since a chart
-  // of nothing is worse than no chart.
+  // Chart — solid pie, one slice per reason, ranked #1 (biggest) through
+  // last in the same order as the reason list below. Hidden when there
+  // are no causal reasons (i.e. every review was outcome-only), since a
+  // chart of nothing is worse than no chart.
   if (_reasonsState.chart) { try { _reasonsState.chart.destroy(); } catch {} }
   const canvas = document.getElementById('reasons-chart');
   const chartWrap = canvas.parentElement;
@@ -983,10 +988,13 @@ function _renderResult(data, saved) {
     const ctx = canvas.getContext('2d');
     const sliceColors = _reasonSliceColors(isPositive, reasons.length);
     const reasonTotal = reasons.reduce((s, r) => s + (r.count || 0), 0);
+    // API returns reasons sorted by count descending, so index+1 doubles
+    // as the rank — same numbering the reason list below already uses.
+    const rankedLabels = reasons.map((r, i) => `#${i + 1} ${r.reason}`);
     _reasonsState.chart = new Chart(ctx, {
-      type: 'doughnut',
+      type: 'pie',
       data: {
-        labels: reasons.map(r => r.reason),
+        labels: rankedLabels,
         datasets: [{
           label: '{% if lang == 'ko' %}리뷰 수{% else %}reviews{% endif %}',
           data: reasons.map(r => r.count || 0),
@@ -996,7 +1004,6 @@ function _renderResult(data, saved) {
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        cutout: '58%',
         plugins: {
           legend: {
             display: true,
