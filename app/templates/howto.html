@@ -308,7 +308,7 @@
 <p>각 강점/약점 Top 5 항목을 <strong>클릭</strong>하면 모달이 열리고, LLM이 해당 카테고리 리뷰 최대 100건을 읽어 <strong>4–6개의 세부 원인</strong>을 추출해 원형(파이) 차트로 보여줍니다.</p>
 <ul>
   <li><strong>샘플 범위</strong>: 해당 (벤더, 카테고리, 감정 밴드) 조합의 리뷰. 강점은 긍정+매우긍정, 약점은 부정+매우부정 합산</li>
-  <li><strong>차트</strong>: 안이 꽉 찬 파이 차트 (원인별 리뷰 수 비중, hover 시 건수+비율 툴팁). 범례·조각 라벨에 <code>#1</code>부터 순위가 매겨져 아래 원인 목록의 번호와 그대로 대응. 강점은 녹색 계열, 약점은 빨강 계열 — 원인마다 색상(hue)을 달리해 조각을 뚜렷하게 구분</li>
+  <li><strong>차트</strong>: 안이 꽉 찬 파이 차트 (원인별 리뷰 수 비중, hover 시 건수+비율 툴팁). 조각마다 서로 뚜렷이 다른 색을 사용해 눈에 잘 띄도록 구분하고(초록·파랑·주황·청록·보라·연두 등 — 강점 팔레트는 빨강 계열을 쓰지 않고, 약점 팔레트는 초록 계열을 쓰지 않음), 1위 조각은 파이에서 살짝 튀어나오게 표시. 범례·조각 라벨에도 <code>#1</code>부터 순위가 매겨져 아래 원인 목록의 번호와 그대로 대응</li>
   <li><strong>예시 리뷰</strong>: 각 원인을 펼치면 대표 리뷰 2–3개 표시</li>
   <li><strong>📌 저장</strong>: 모달 하단 <code>💾 카드로 저장</code> → DB에 영구 저장. 다음 클릭부터 <strong>LLM 호출 0건</strong>으로 즉시 불러옴. Render 재배포로 메모리 캐시가 날아가도 살아남음</li>
   <li>저장된 항목은 강점/약점 텍스트 옆에 <strong>📌</strong> 아이콘으로 표시됨</li>
@@ -779,7 +779,7 @@ want your own taxonomy:</p>
 
 <h3>8.1 Click strength/weakness → reason analysis</h3>
 <ul>
-  <li>Clicking a top-5 entry opens a modal; Claude reads up to 100 reviews of that (vendor, category, band) and extracts 4–6 causal reasons, shown as a solid pie chart (share of reviews per reason, hover for count + %). Legend/slice labels are ranked <code>#1</code> onward, matching the numbering in the reason list below — green hues for strengths, red hues for weaknesses, each reason a distinct hue so slices stay clearly distinguishable.</li>
+  <li>Clicking a top-5 entry opens a modal; Claude reads up to 100 reviews of that (vendor, category, band) and extracts 4–6 causal reasons, shown as a solid pie chart (share of reviews per reason, hover for count + %). Each slice gets a genuinely distinct color (green/blue/amber/cyan/violet/lime for strengths, red/orange/pink/violet/olive/teal for weaknesses — strengths never reuse red, weaknesses never reuse green) so slices stay easy to tell apart, and the #1 slice pops out slightly from the pie. Legend/slice labels are ranked <code>#1</code> onward, matching the numbering in the reason list below.</li>
   <li><strong>💾 Save as card</strong> → permanent DB row, future clicks load instantly with zero LLM cost. 🔄 Re-analyze is opt-in. 📌 icon marks saved strengths/weaknesses.</li>
   <li><strong>Positive-band polarity guard</strong>: reasons containing absence/lack keywords (<code>부재 · 결핍 · 미흡 · missing · lack of · absent · wish it had</code> …) are stripped from the strength list and bucketed under simple_responses, so an overall-positive review mentioning a missing feature doesn't pollute the strengths panel.</li>
   <li><strong>Sample count integrity</strong>: <code>causal + simple = sample size</code> always holds. The LLM occasionally drops reviews into neither bucket; leftover IDs auto-fall into simple_responses.</li>

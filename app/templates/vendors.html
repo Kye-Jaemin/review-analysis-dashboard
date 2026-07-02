@@ -926,23 +926,19 @@ async function loadSavedReasons(cardId) {
   }
 }
 
-// Per-slice colors within the polarity family (green hues for strengths,
-// red hues for weaknesses) so pie slices stay visually distinct from
-// each other while keeping the strength/weakness color language intact.
-// Spreads HUE across the family range rather than just lightness — a
-// pure lightness gradient made neighboring slices blend together and
-// was hard to tell apart, especially for the smaller trailing slices.
+// Hand-picked, genuinely distinct hues per slice — NOT a lightness ramp
+// within one hue family. An earlier version varied only lightness (then
+// only hue) within green/red, but both still read as "just one color"
+// at a glance, especially for the smaller trailing slices. Each palette
+// avoids the *other* polarity's signature color (no red in a strengths
+// chart, no green in a weaknesses chart) so a slice never looks like it
+// sends the wrong good/bad signal, while still spanning enough of the
+// hue wheel to be unmistakably different from its neighbors.
+const _POSITIVE_SLICE_COLORS = ['#15803d', '#2563eb', '#b45309', '#0e7490', '#7c3aed', '#65a30d'];
+const _NEGATIVE_SLICE_COLORS = ['#b91c1c', '#c2410c', '#be185d', '#7c3aed', '#a16207', '#0f766e'];
 function _reasonSliceColors(isPositive, n) {
-  const hueStart = isPositive ? 100 : 330;   // yellow-green / pink-red
-  let hueEnd = isPositive ? 176 : 40;        // teal-green / orange-red
-  if (hueEnd < hueStart) hueEnd += 360;      // negative range wraps through 0°
-  const sat = isPositive ? 62 : 72;
-  const light = isPositive ? 42 : 50;
-  return Array.from({length: n}, (_, i) => {
-    const t = n > 1 ? i / (n - 1) : 0;
-    const hue = Math.round((hueStart + (hueEnd - hueStart) * t) % 360);
-    return `hsl(${hue}, ${sat}%, ${light}%)`;
-  });
+  const palette = isPositive ? _POSITIVE_SLICE_COLORS : _NEGATIVE_SLICE_COLORS;
+  return Array.from({length: n}, (_, i) => palette[i % palette.length]);
 }
 
 function _renderResult(data, saved) {
@@ -991,6 +987,9 @@ function _renderResult(data, saved) {
     // API returns reasons sorted by count descending, so index+1 doubles
     // as the rank — same numbering the reason list below already uses.
     const rankedLabels = reasons.map((r, i) => `#${i + 1} ${r.reason}`);
+    // Pop the #1 (biggest) slice out from the pie so the top reason is
+    // unmistakable at a glance, on top of the #1 label and its size.
+    const sliceOffsets = reasons.map((_, i) => i === 0 ? 16 : 0);
     _reasonsState.chart = new Chart(ctx, {
       type: 'pie',
       data: {
@@ -999,6 +998,9 @@ function _renderResult(data, saved) {
           label: '{% if lang == 'ko' %}리뷰 수{% else %}reviews{% endif %}',
           data: reasons.map(r => r.count || 0),
           backgroundColor: sliceColors,
+          offset: sliceOffsets,
+          borderColor: '#fff',
+          borderWidth: 2,
         }]
       },
       options: {
