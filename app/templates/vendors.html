@@ -716,7 +716,7 @@ function collapseAllVendors() {
 
         <!-- Chart -->
         <div class="bg-gray-50 rounded p-3">
-          <canvas id="reasons-chart" style="max-height: 280px;"></canvas>
+          <canvas id="reasons-chart" style="max-height: 320px;"></canvas>
         </div>
 
         <!-- Reason list with examples -->
@@ -926,6 +926,21 @@ async function loadSavedReasons(cardId) {
   }
 }
 
+// Per-slice shades of the polarity color (green family for strengths,
+// red family for weaknesses) so doughnut slices stay visually distinct
+// from each other while keeping the strength/weakness color language
+// intact. Darkest slice first (usually the biggest reason, since the
+// API returns reasons sorted by count descending).
+function _reasonSliceColors(isPositive, n) {
+  const hue = isPositive ? 142 : 0;
+  const sat = isPositive ? 55 : 72;
+  const span = 34; // lightness range covered across all slices
+  return Array.from({length: n}, (_, i) => {
+    const l = 34 + (n > 1 ? i * (span / (n - 1)) : 0);
+    return `hsl(${hue}, ${sat}%, ${Math.round(l)}%)`;
+  });
+}
+
 function _renderResult(data, saved) {
   const reasons = data.reasons || [];
   const simple = data.simple_responses || {count: 0, examples: []};
@@ -957,40 +972,45 @@ function _renderResult(data, saved) {
   // defined` whenever the chart branch is skipped.
   const isPositive = data.band === 'positive';
 
-  // Chart — horizontal bars. Hidden when there are no causal reasons
-  // (i.e. every review was outcome-only), since a chart of nothing is
-  // worse than no chart.
+  // Chart — doughnut, one slice per reason. Hidden when there are no
+  // causal reasons (i.e. every review was outcome-only), since a chart
+  // of nothing is worse than no chart.
   if (_reasonsState.chart) { try { _reasonsState.chart.destroy(); } catch {} }
   const canvas = document.getElementById('reasons-chart');
   const chartWrap = canvas.parentElement;
   if (reasons.length > 0) {
     chartWrap.classList.remove('hidden');
     const ctx = canvas.getContext('2d');
-    const baseColor = isPositive ? 'rgba(22,163,74,0.85)' : 'rgba(220,38,38,0.85)';
-    const borderColor = isPositive ? 'rgb(22,163,74)' : 'rgb(220,38,38)';
+    const sliceColors = _reasonSliceColors(isPositive, reasons.length);
+    const reasonTotal = reasons.reduce((s, r) => s + (r.count || 0), 0);
     _reasonsState.chart = new Chart(ctx, {
-      type: 'bar',
+      type: 'doughnut',
       data: {
         labels: reasons.map(r => r.reason),
         datasets: [{
           label: '{% if lang == 'ko' %}리뷰 수{% else %}reviews{% endif %}',
           data: reasons.map(r => r.count || 0),
-          backgroundColor: baseColor,
-          borderColor: borderColor,
-          borderWidth: 1,
+          backgroundColor: sliceColors,
         }]
       },
       options: {
-        indexAxis: 'y',
         responsive: true,
         maintainAspectRatio: false,
+        cutout: '58%',
         plugins: {
-          legend: { display: false },
-          tooltip: { callbacks: { label: ctx => ctx.parsed.x + ' {% if lang == 'ko' %}건{% else %}reviews{% endif %}' } }
-        },
-        scales: {
-          x: { beginAtZero: true, ticks: { precision: 0 } },
-          y: { ticks: { autoSkip: false, font: { size: 11 } } }
+          legend: {
+            display: true,
+            position: 'bottom',
+            labels: { boxWidth: 10, boxHeight: 10, padding: 10, font: { size: 11 } },
+          },
+          tooltip: {
+            callbacks: {
+              label: ctx => {
+                const pct = reasonTotal ? (ctx.parsed / reasonTotal * 100).toFixed(1) : '0.0';
+                return `${ctx.label}: ${ctx.parsed} {% if lang == 'ko' %}건{% else %}reviews{% endif %} (${pct}%)`;
+              }
+            }
+          }
         }
       }
     });
