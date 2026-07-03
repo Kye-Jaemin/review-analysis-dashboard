@@ -168,6 +168,20 @@
   }
   .v3-heat-cell { transition: transform .12s ease; }
   .v3-heat-cell:hover { transform: scale(1.12); position: relative; z-index: 1; }
+
+  /* Fullscreen viz — CSS-driven so it works both via the native
+     Fullscreen API (:fullscreen sizes the element to the viewport
+     already) and as a fixed-overlay fallback on browsers/contexts
+     that block requestFullscreen (e.g. a sandboxed iframe). */
+  #v3-viz.v3-viz-fullscreen {
+    position: fixed; inset: 0; z-index: 9999; background: #fff;
+    padding: 16px 20px 20px; margin: 0; border-top: none;
+    display: flex; flex-direction: column;
+  }
+  #v3-viz.v3-viz-fullscreen #v3-viz-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+  .v3-viz-chart-wrap { height: 320px; }
+  #v3-viz.v3-viz-fullscreen .v3-viz-chart-wrap { height: 100%; }
+  #v3-viz-fs-btn.active { color: #4f46e5; border-color: #c7d2fe; background: #eef2ff; }
   .v3-minibar-fill {
     height: 100%; border-radius: 999px; width: 0;
     background: linear-gradient(90deg,#6366f1,#a855f7);
@@ -1066,9 +1080,69 @@ function v3BuildCriteriaAgg() {
 
 function v3VizCanvas() {
   const body = document.getElementById('v3-viz-body');
-  body.innerHTML = '<div style="height:320px"><canvas id="v3-viz-canvas"></canvas></div>';
+  body.innerHTML = '<div class="v3-viz-chart-wrap"><canvas id="v3-viz-canvas"></canvas></div>';
   return document.getElementById('v3-viz-canvas');
 }
+function v3VizRequestFullscreen(el) {
+  const fn = el.requestFullscreen || el.webkitRequestFullscreen;
+  return fn ? fn.call(el) : Promise.reject(new Error('unsupported'));
+}
+function v3VizExitFullscreen() {
+  const fn = document.exitFullscreen || document.webkitExitFullscreen;
+  return fn ? fn.call(document) : Promise.resolve();
+}
+function v3VizFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+function v3VizToggleFullscreen() {
+  const viz = document.getElementById('v3-viz');
+  if (!viz) return;
+  const active = viz.classList.contains('v3-viz-fullscreen');
+  if (active) {
+    if (v3VizFullscreenElement() === viz) v3VizExitFullscreen().catch(() => v3VizSetFullscreen(false));
+    else v3VizSetFullscreen(false);
+  } else {
+    // Prefer the real Fullscreen API (covers the whole monitor); if it's
+    // unavailable or blocked (e.g. a sandboxed iframe), fall back to a
+    // fixed-position CSS overlay so the button still does something.
+    v3VizRequestFullscreen(viz).catch(() => v3VizSetFullscreen(true));
+  }
+}
+function v3VizSetFullscreen(on) {
+  const viz = document.getElementById('v3-viz');
+  const btn = document.getElementById('v3-viz-fs-btn');
+  if (!viz) return;
+  viz.classList.toggle('v3-viz-fullscreen', on);
+  if (btn) {
+    btn.textContent = on ? '✕' : '⛶';
+    btn.classList.toggle('active', on);
+    btn.title = on
+      ? '{% if lang == "ko" %}전체화면 종료{% else %}Exit fullscreen{% endif %}'
+      : '{% if lang == "ko" %}전체화면으로 보기{% else %}View fullscreen{% endif %}';
+  }
+  // Re-render so the chart/legend size to the new container dimensions.
+  v3VizRender();
+}
+// Single source of truth: whenever the browser's real fullscreen state
+// changes (Esc, F11, our own request/exit calls), sync the CSS class to
+// match. Covers Esc-to-exit, which never goes through v3VizToggleFullscreen.
+['fullscreenchange', 'webkitfullscreenchange'].forEach(ev => {
+  document.addEventListener(ev, () => {
+    const viz = document.getElementById('v3-viz');
+    if (!viz) return;
+    const isNativeFs = v3VizFullscreenElement() === viz;
+    if (isNativeFs !== viz.classList.contains('v3-viz-fullscreen')) v3VizSetFullscreen(isNativeFs);
+  });
+});
+// The CSS-fallback overlay (no native Fullscreen API involved) needs its
+// own Escape handling since there's no real :fullscreen to exit.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const viz = document.getElementById('v3-viz');
+  if (viz && viz.classList.contains('v3-viz-fullscreen') && !v3VizFullscreenElement()) {
+    v3VizSetFullscreen(false);
+  }
+});
 function v3VizCaption(text) {
   const el = document.getElementById('v3-viz-caption');
   if (el) el.textContent = text;

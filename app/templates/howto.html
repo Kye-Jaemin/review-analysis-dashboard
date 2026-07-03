@@ -426,6 +426,7 @@ WW       | strength | 체중 감량   | 83.1 | ... | 음식 추적 편의성(11)
   <li><strong>📚 스택 막대</strong>: 기준별 벤더 구성 비교 (상위 N + Other)</li>
   <li><strong>🗂️ 트리맵</strong>: 기준·벤더 면적 비교 (CDN 차단 시 안내 메시지로 graceful degrade)</li>
   <li><strong>Top-N 셀렉터</strong> (6 / 8 / 12 / All): 레이더·스택에 표시할 벤더 수 조절 (기본 8). 캡션에 "top N of M" 표기. 도넛·트리맵·히트맵에서는 의미 없어 숨김</li>
+  <li><strong>⛶ 전체화면 (NEW)</strong>: 탭 우측 버튼 클릭 시 현재 차트(레이더 등 5종 모두)를 화면 전체 크기로 확대. 브라우저의 Fullscreen API 사용 (Esc 또는 ✕ 버튼으로 종료), 지원 안 되는 환경에서는 화면을 덮는 오버레이로 대체 동작</li>
   <li><code>prefers-reduced-motion</code> 시 모든 애니메이션 비활성화. 차트는 패널을 펼친 뒤에만 렌더(0-size canvas 빈 화면 방지)</li>
 </ul>
 
@@ -835,6 +836,7 @@ want your own taxonomy:</p>
   <li><strong>📚 Stacked bar</strong> — vendor composition per criterion (top-N + Other).</li>
   <li><strong>🗂️ Treemap</strong> — area comparison (graceful message if its CDN is blocked).</li>
   <li><strong>Top-N selector</strong> (6 / 8 / 12 / All) controls how many vendors radar/stacked plot (default 8; caption shows "top N of M"); hidden for doughnut/treemap/heatmap.</li>
+  <li><strong>⛶ Fullscreen (NEW)</strong> — the button next to the tabs expands the current chart (any of the 5, including the vendor radar) to fill the screen, via the browser's Fullscreen API (Esc or the ✕ button to exit); falls back to a full-screen overlay where the Fullscreen API isn't available.</li>
   <li><code>prefers-reduced-motion</code> disables all animation; charts render only once the panel is expanded (a 0-size canvas would draw blank).</li>
 </ul>
 
