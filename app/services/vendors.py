@@ -32,6 +32,7 @@ from app.models import (
     Review,
     Source,
 )
+from app.services.vendor_category_aliases import get_alias_map
 
 
 # Sentiment buckets ordered worst → best so callers can iterate in display
@@ -81,6 +82,33 @@ def _wilson_lower_bound(p_hat: float, n: int, z: float = _WILSON_Z) -> float:
     centre = p_hat + (z * z) / (2.0 * n)
     margin = z * math.sqrt((p_hat * (1.0 - p_hat) + (z * z) / (4.0 * n)) / n)
     return max(0.0, (centre - margin) / denom)
+
+
+def _apply_alias(
+    node: dict, vendor_key: str, band: str, alias_map: dict
+) -> dict:
+    """Return a per-band COPY of node with any display alias applied.
+
+    A copy, not a mutation, because the same node dict can rank into both
+    strengths and weaknesses (e.g. a mediocre category filling out both
+    Top-5s on a vendor with few auto-categories) — mutating in place would
+    make an alias set on one band bleed into the other.
+    """
+    out = dict(node)
+    out["original_name"] = node["name"]
+    out["original_description"] = node.get("description")
+    alias = alias_map.get((vendor_key, _norm_alias_key(node["name"]), band))
+    out["aliased"] = alias is not None
+    if alias:
+        if alias.display_name:
+            out["name"] = alias.display_name
+        if alias.display_description:
+            out["description"] = alias.display_description
+    return out
+
+
+def _norm_alias_key(s: str) -> str:
+    return (s or "").strip().lower()
 
 # Vendor stems that are actually the same company under different store
 # branding. After _vendor_key extracts the source's stem, this map merges
@@ -237,6 +265,11 @@ async def list_vendors(
     for key, override in _VENDOR_DISPLAY_OVERRIDE.items():
         if key in vendor_groups:
             vendor_groups[key]["display"] = override
+
+    # Display-only aliases for strength/weakness cards — one query for
+    # every vendor this call is about to render, keyed by
+    # (vendor_key, category_name_lower, band). See _apply_alias() below.
+    alias_map = await get_alias_map(session, list(vendor_groups.keys()))
 
     vendors: list[dict] = []
     for key, g in vendor_groups.items():
@@ -413,12 +446,18 @@ async def list_vendors(
                 node["small_sample"] = total < 30
                 cat_buckets.append(node)
 
-        strengths = sorted(
-            cat_buckets, key=lambda x: (x["pos_score"], x["total"]), reverse=True
-        )[:5]
-        weaknesses = sorted(
-            cat_buckets, key=lambda x: (x["neg_score"], x["total"]), reverse=True
-        )[:5]
+        strengths = [
+            _apply_alias(n, key, "positive", alias_map)
+            for n in sorted(
+                cat_buckets, key=lambda x: (x["pos_score"], x["total"]), reverse=True
+            )[:5]
+        ]
+        weaknesses = [
+            _apply_alias(n, key, "negative", alias_map)
+            for n in sorted(
+                cat_buckets, key=lambda x: (x["neg_score"], x["total"]), reverse=True
+            )[:5]
+        ]
 
         vendors.append({
             "key": key,

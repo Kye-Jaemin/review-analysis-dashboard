@@ -241,13 +241,14 @@
                    ranking. Saved-card styling still takes precedence. #}
                 {% set dim = pct < 30 %}
                 {% set rank_icon = ['🥇','🥈','🥉','4.','5.'][loop.index0] %}
-                {% set saved_card_id = saved_lookup.get((v.key, (c.name or '').strip().lower(), 'positive')) %}
+                {% set saved_card_id = saved_lookup.get((v.key, (c.original_name or '').strip().lower(), 'positive')) %}
                 <li class="rounded-md p-2.5 border hover:shadow-sm transition-all cursor-pointer
                            {% if saved_card_id %}bg-emerald-50/80 border-emerald-300 border-l-4 border-l-emerald-500 hover:border-emerald-400{% elif dim %}bg-gray-200 border-gray-400 hover:border-gray-500{% else %}bg-white/70 border-green-100 hover:border-green-300{% endif %}"
                     data-reasons-trigger
                     data-vendor-key="{{ v.key }}"
                     data-vendor-display="{{ v.display }}"
-                    data-category="{{ c.name }}"
+                    data-category="{{ c.original_name }}"
+                    data-display-category="{{ c.name }}"
                     data-band="positive"
                     data-saved-id="{{ saved_card_id or '' }}"
                     title="{% if saved_card_id %}{% if lang == 'ko' %}저장된 원인 분석 보기 (LLM 호출 없음){% else %}View saved reasons (no LLM call){% endif %}{% else %}{% if lang == 'ko' %}클릭하면 이 강점의 세부 원인을 분석합니다{% else %}Click to analyze the specific reasons behind this strength{% endif %}{% endif %}">
@@ -261,6 +262,19 @@
                         📌 {% if lang == 'ko' %}저장됨{% else %}saved{% endif %}
                       </span>
                     {% endif %}
+                    {% if c.aliased %}
+                      <span class="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold border border-indigo-300"
+                            title="{% if lang == 'ko' %}원래 이름: {{ c.original_name }}{% else %}original: {{ c.original_name }}{% endif %}">
+                        ✏️ {% if lang == 'ko' %}별칭{% else %}alias{% endif %}
+                      </span>
+                    {% endif %}
+                    <button type="button" data-alias-edit-trigger
+                            data-vendor-key="{{ v.key }}" data-band="positive"
+                            data-original-name="{{ c.original_name }}"
+                            data-current-name="{{ c.name }}"
+                            data-current-description="{{ c.description or '' }}"
+                            class="shrink-0 text-gray-400 hover:text-indigo-600 text-xs leading-none px-0.5"
+                            title="{% if lang == 'ko' %}표시 이름·설명 수정 (실제 카테고리는 변경되지 않음){% else %}Edit display name/description (doesn't change the underlying category){% endif %}">✏️</button>
                     <span class="shrink-0 text-right" title="{% if dim %}{% if lang == 'ko' %}긍정 비율 30% 미만 — 약한 신호. {% else %}Positive ratio under 30 % — weak signal. {% endif %}{% endif %}{% if lang == 'ko' %}Wilson 신뢰 점수: {{ score }}%{% else %}Wilson confidence score: {{ score }}%{% endif %}">
                       <span class="text-base font-bold {% if dim %}text-gray-700{% else %}text-green-700{% endif %} tabular-nums">{{ pct }}%</span>
                       <span class="text-[10px] text-gray-600 ml-1 tabular-nums">({{ '{:,}'.format(c.total) }})</span>
@@ -314,13 +328,14 @@
                    vendor's Top 5. Dim it. #}
                 {% set dim = pct < 30 %}
                 {% set rank_icon = ['🚨','⚠','⚠','4.','5.'][loop.index0] %}
-                {% set saved_card_id = saved_lookup.get((v.key, (c.name or '').strip().lower(), 'negative')) %}
+                {% set saved_card_id = saved_lookup.get((v.key, (c.original_name or '').strip().lower(), 'negative')) %}
                 <li class="rounded-md p-2.5 border hover:shadow-sm transition-all cursor-pointer
                            {% if saved_card_id %}bg-emerald-50/80 border-emerald-300 border-l-4 border-l-emerald-500 hover:border-emerald-400{% elif dim %}bg-gray-200 border-gray-400 hover:border-gray-500{% else %}bg-white/70 border-red-100 hover:border-red-300{% endif %}"
                     data-reasons-trigger
                     data-vendor-key="{{ v.key }}"
                     data-vendor-display="{{ v.display }}"
-                    data-category="{{ c.name }}"
+                    data-category="{{ c.original_name }}"
+                    data-display-category="{{ c.name }}"
                     data-band="negative"
                     data-saved-id="{{ saved_card_id or '' }}"
                     title="{% if saved_card_id %}{% if lang == 'ko' %}저장된 원인 분석 보기 (LLM 호출 없음){% else %}View saved reasons (no LLM call){% endif %}{% else %}{% if lang == 'ko' %}클릭하면 이 약점의 세부 원인을 분석합니다{% else %}Click to analyze the specific reasons behind this weakness{% endif %}{% endif %}">
@@ -332,6 +347,19 @@
                         📌 {% if lang == 'ko' %}저장됨{% else %}saved{% endif %}
                       </span>
                     {% endif %}
+                    {% if c.aliased %}
+                      <span class="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold border border-indigo-300"
+                            title="{% if lang == 'ko' %}원래 이름: {{ c.original_name }}{% else %}original: {{ c.original_name }}{% endif %}">
+                        ✏️ {% if lang == 'ko' %}별칭{% else %}alias{% endif %}
+                      </span>
+                    {% endif %}
+                    <button type="button" data-alias-edit-trigger
+                            data-vendor-key="{{ v.key }}" data-band="negative"
+                            data-original-name="{{ c.original_name }}"
+                            data-current-name="{{ c.name }}"
+                            data-current-description="{{ c.description or '' }}"
+                            class="shrink-0 text-gray-400 hover:text-indigo-600 text-xs leading-none px-0.5"
+                            title="{% if lang == 'ko' %}표시 이름·설명 수정 (실제 카테고리는 변경되지 않음){% else %}Edit display name/description (doesn't change the underlying category){% endif %}">✏️</button>
                     <span class="shrink-0 text-right" title="{% if dim %}{% if lang == 'ko' %}부정 비율 30% 미만 — 약한 신호. {% else %}Negative ratio under 30 % — weak signal. {% endif %}{% endif %}{% if lang == 'ko' %}Wilson 신뢰 점수: {{ score }}%{% else %}Wilson confidence score: {{ score }}%{% endif %}">
                       <span class="text-base font-bold {% if dim %}text-gray-700{% else %}text-red-700{% endif %} tabular-nums">{{ pct }}%</span>
                       <span class="text-[10px] text-gray-600 ml-1 tabular-nums">({{ '{:,}'.format(c.total) }})</span>
@@ -673,6 +701,65 @@ function collapseAllVendors() {
    also portals this node to <body> on open so no ancestor styling can
    ever capture its fixed positioning.
 #}
+{# Alias-edit modal — relabels a strength/weakness card's displayed
+   name/description without touching the underlying AutoCategory (which
+   is shared by both bands and would be overwritten on re-analysis
+   anyway). See app.models.vendor_category_alias. #}
+<div id="alias-modal"
+     class="fixed inset-0 z-50 hidden bg-black/50 flex items-center justify-center p-4"
+     onclick="if (event.target === this) closeAliasModal()">
+  <div class="bg-white rounded-lg shadow-2xl w-full max-w-md overflow-hidden">
+    <div class="px-5 py-3 border-b flex items-center gap-2">
+      <span class="text-lg">✏️</span>
+      <div class="flex-1 min-w-0">
+        <div class="text-sm font-semibold text-gray-900">
+          {% if lang == 'ko' %}표시 이름·설명 수정{% else %}Edit display name/description{% endif %}
+        </div>
+        <div class="text-[11px] text-gray-500" id="alias-modal-subtitle"></div>
+      </div>
+      <button type="button" onclick="closeAliasModal()"
+              class="text-gray-400 hover:text-gray-700 text-2xl leading-none px-2" aria-label="close">×</button>
+    </div>
+    <div class="p-5 space-y-3">
+      <div class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">
+        {% if lang == 'ko' %}
+          이 카드에만 표시되는 별칭입니다. 실제 자동 카테고리는 바뀌지 않고, 강점·약점 카드도 서로 독립적으로 관리됩니다.
+        {% else %}
+          Display-only for this card. The underlying auto-category is unchanged, and the strength/weakness cards are edited independently.
+        {% endif %}
+      </div>
+      <div>
+        <label class="text-xs text-gray-500 block mb-1">{% if lang == 'ko' %}표시 이름{% else %}Display name{% endif %}</label>
+        <input id="alias-modal-name" type="text" maxlength="200"
+               class="w-full border border-gray-300 rounded px-2 py-1.5 text-sm" />
+        <div class="text-[10px] text-gray-400 mt-0.5" id="alias-modal-original-name"></div>
+      </div>
+      <div>
+        <label class="text-xs text-gray-500 block mb-1">{% if lang == 'ko' %}표시 설명{% else %}Display description{% endif %}</label>
+        <textarea id="alias-modal-description" rows="3" maxlength="1000"
+                  class="w-full border border-gray-300 rounded px-2 py-1.5 text-sm"></textarea>
+      </div>
+      <div id="alias-modal-error" class="hidden text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2"></div>
+    </div>
+    <div class="px-5 py-3 border-t flex items-center justify-between gap-2 bg-gray-50">
+      <button type="button" id="alias-modal-reset" onclick="resetAliasModal()"
+              class="text-xs text-gray-500 hover:text-rose-600 hover:underline">
+        {% if lang == 'ko' %}원래대로{% else %}Reset to original{% endif %}
+      </button>
+      <div class="flex items-center gap-2">
+        <button type="button" onclick="closeAliasModal()"
+                class="px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-100 rounded">
+          {% if lang == 'ko' %}취소{% else %}Cancel{% endif %}
+        </button>
+        <button type="button" onclick="saveAliasModal()"
+                class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded shadow-sm">
+          {% if lang == 'ko' %}저장{% else %}Save{% endif %}
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="reasons-modal"
      class="fixed inset-0 z-50 hidden bg-black/50 flex items-center justify-center p-4"
      onclick="if (event.target === this) closeReasonsModal()">
@@ -797,6 +884,7 @@ function openReasonsModalFor(el) {
   const vk = el.dataset.vendorKey;
   const vd = el.dataset.vendorDisplay;
   const cat = el.dataset.category;
+  const catDisplay = el.dataset.displayCategory || cat;
   const band = el.dataset.band;
   const savedId = parseInt(el.dataset.savedId, 10);
   _reasonsState.trigger = el;
@@ -810,7 +898,7 @@ function openReasonsModalFor(el) {
   // Header
   document.getElementById('reasons-modal-band-label').textContent =
     _BAND_LABEL[band] + ' · ' + vd;
-  document.getElementById('reasons-modal-title').textContent = cat;
+  document.getElementById('reasons-modal-title').textContent = catDisplay;
   document.getElementById('reasons-modal-icon').textContent =
     band === 'positive' ? '💡' : '⚠️';
 
@@ -1347,8 +1435,96 @@ async function _expandReasonReviews(btn) {
   }
 }
 
+// ----------------------------------------------------------------------------
+// Alias-edit modal (display-only rename of a strength/weakness card)
+// ----------------------------------------------------------------------------
+let _aliasModalCtx = null;
+
+function openAliasModal(btn) {
+  _aliasModalCtx = {
+    vendorKey: btn.dataset.vendorKey,
+    band: btn.dataset.band,
+    originalName: btn.dataset.originalName,
+  };
+  const bandLabel = btn.dataset.band === 'positive'
+    ? '{% if lang == "ko" %}강점{% else %}strength{% endif %}'
+    : '{% if lang == "ko" %}약점{% else %}weakness{% endif %}';
+  document.getElementById('alias-modal-subtitle').textContent = bandLabel + ' · ' + btn.dataset.originalName;
+  document.getElementById('alias-modal-name').value = btn.dataset.currentName || '';
+  document.getElementById('alias-modal-description').value = btn.dataset.currentDescription || '';
+  document.getElementById('alias-modal-original-name').textContent =
+    '{% if lang == "ko" %}원래 이름: {% else %}original: {% endif %}' + btn.dataset.originalName;
+  document.getElementById('alias-modal-error').classList.add('hidden');
+  document.getElementById('alias-modal').classList.remove('hidden');
+}
+function closeAliasModal() {
+  document.getElementById('alias-modal').classList.add('hidden');
+  _aliasModalCtx = null;
+}
+async function saveAliasModal() {
+  if (!_aliasModalCtx) return;
+  const errEl = document.getElementById('alias-modal-error');
+  errEl.classList.add('hidden');
+  const name = document.getElementById('alias-modal-name').value.trim();
+  const description = document.getElementById('alias-modal-description').value.trim();
+  try {
+    const res = await fetch('/api/vendor-category-alias', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        vendor_key: _aliasModalCtx.vendorKey,
+        category_name: _aliasModalCtx.originalName,
+        band: _aliasModalCtx.band,
+        display_name: name || null,
+        display_description: description || null,
+      }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      errEl.textContent = (data && data.detail) || 'save failed';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    window.location.reload();
+  } catch (e) {
+    errEl.textContent = String(e);
+    errEl.classList.remove('hidden');
+  }
+}
+async function resetAliasModal() {
+  if (!_aliasModalCtx) return;
+  try {
+    const params = new URLSearchParams({
+      vendor_key: _aliasModalCtx.vendorKey,
+      category_name: _aliasModalCtx.originalName,
+      band: _aliasModalCtx.band,
+    });
+    const res = await fetch('/api/vendor-category-alias?' + params.toString(), { method: 'DELETE' });
+    // 404 just means there was no alias to begin with — treat as success.
+    if (!res.ok && res.status !== 404) {
+      const data = await res.json().catch(() => null);
+      const errEl = document.getElementById('alias-modal-error');
+      errEl.textContent = (data && data.detail) || 'reset failed';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    window.location.reload();
+  } catch (e) {
+    const errEl = document.getElementById('alias-modal-error');
+    errEl.textContent = String(e);
+    errEl.classList.remove('hidden');
+  }
+}
+
 // Wire up clicks. Delegated to body for resilience across HTMX swaps.
 document.body.addEventListener('click', (e) => {
+  const editBtn = e.target.closest('[data-alias-edit-trigger]');
+  if (editBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    openAliasModal(editBtn);
+    return;
+  }
   const trigger = e.target.closest('[data-reasons-trigger]');
   if (trigger) {
     e.preventDefault();
@@ -1360,6 +1536,9 @@ document.body.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !document.getElementById('reasons-modal').classList.contains('hidden')) {
     closeReasonsModal();
+  }
+  if (e.key === 'Escape' && !document.getElementById('alias-modal').classList.contains('hidden')) {
+    closeAliasModal();
   }
 });
 </script>

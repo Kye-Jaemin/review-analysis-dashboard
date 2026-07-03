@@ -31,6 +31,10 @@ from app.services.vendor_categories import (
     list_vendor_categories,
     resolve_vendor_category_source_ids,
 )
+from app.services.vendor_category_aliases import (
+    delete_vendor_category_alias,
+    set_vendor_category_alias,
+)
 from app.services.vendors import list_vendors
 from app.templating import render
 
@@ -69,6 +73,59 @@ async def vendors_page(
         allowed_models=settings.allowed_models,
         default_model=settings.ANTHROPIC_MODEL,
     )
+
+
+# ----------------------------------------------------------------------------
+# Strength/weakness card display aliases
+# ----------------------------------------------------------------------------
+# Renames a Top-5 card's displayed name/description without touching the
+# underlying AutoCategory (shared by both bands, overwritten on re-analysis).
+# See app.models.vendor_category_alias for the full rationale.
+
+
+class VendorCategoryAliasBody(BaseModel):
+    vendor_key: str = Field(..., min_length=1)
+    category_name: str = Field(..., min_length=1)
+    band: str = Field(..., pattern="^(positive|negative)$")
+    display_name: Optional[str] = Field(None, max_length=200)
+    display_description: Optional[str] = None
+
+
+@router.put("/api/vendor-category-alias")
+async def put_vendor_category_alias(
+    body: VendorCategoryAliasBody, session: AsyncSession = Depends(get_session)
+):
+    try:
+        alias = await set_vendor_category_alias(
+            session,
+            vendor_key=body.vendor_key,
+            category_name=body.category_name,
+            band=body.band,
+            display_name=body.display_name,
+            display_description=body.display_description,
+        )
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return {
+        "id": alias.id,
+        "display_name": alias.display_name,
+        "display_description": alias.display_description,
+    }
+
+
+@router.delete("/api/vendor-category-alias")
+async def delete_vendor_category_alias_endpoint(
+    vendor_key: str = Query(...),
+    category_name: str = Query(...),
+    band: str = Query(..., pattern="^(positive|negative)$"),
+    session: AsyncSession = Depends(get_session),
+):
+    ok = await delete_vendor_category_alias(
+        session, vendor_key=vendor_key, category_name=category_name, band=band
+    )
+    if not ok:
+        raise HTTPException(404, "alias not found")
+    return {"ok": True}
 
 
 # ----------------------------------------------------------------------------
@@ -427,7 +484,12 @@ async def _build_export_rows(
                 if exclude_weak and pos_pct < WEAK_THRESHOLD:
                     continue
                 name = (s.get("name") or "").strip()
-                key = (v.get("key"), name.lower(), "positive")
+                # Saved reason cards are keyed by the real category name —
+                # look those up by original_name, not the (possibly
+                # aliased) display name, so an alias doesn't orphan the
+                # saved-reasons column in the export.
+                lookup_name = (s.get("original_name") or name).strip()
+                key = (v.get("key"), lookup_name.lower(), "positive")
                 rows.append([
                     v.get("display") or v.get("key"),
                     "strength",
@@ -445,7 +507,8 @@ async def _build_export_rows(
                 if exclude_weak and neg_pct < WEAK_THRESHOLD:
                     continue
                 name = (w.get("name") or "").strip()
-                key = (v.get("key"), name.lower(), "negative")
+                lookup_name = (w.get("original_name") or name).strip()
+                key = (v.get("key"), lookup_name.lower(), "negative")
                 rows.append([
                     v.get("display") or v.get("key"),
                     "weakness",

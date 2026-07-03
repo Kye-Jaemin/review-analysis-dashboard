@@ -38,6 +38,7 @@ async def init_db() -> None:
         source,
         theme_snapshot,
         vendor_category,
+        vendor_category_alias,
         vendor_reason_card,
     )
 

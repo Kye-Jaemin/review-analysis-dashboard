@@ -125,10 +125,15 @@ async def _resolve_vendor_category(
     cat_display = category_name
     cat_description: Optional[str] = None
     for s in vendor.get("strengths", []) + vendor.get("weaknesses", []):
-        if (s.get("name") or "").strip().lower() == target:
+        # Match on original_name, not the (possibly display-aliased) name —
+        # the caller always sends the real category name (see
+        # data-category in vendors.html), and the extraction LLM below
+        # should reason over the real category/description, not a
+        # user-facing alias that may reframe it for display purposes.
+        if (s.get("original_name") or s.get("name") or "").strip().lower() == target:
             cat_ids.extend(s.get("cat_ids") or [])
-            cat_display = s.get("name") or cat_display
-            cat_description = s.get("description") or cat_description
+            cat_display = s.get("original_name") or s.get("name") or cat_display
+            cat_description = s.get("original_description") or s.get("description") or cat_description
     # Dedup while preserving order.
     seen: set[int] = set()
     deduped_ids: list[int] = []
