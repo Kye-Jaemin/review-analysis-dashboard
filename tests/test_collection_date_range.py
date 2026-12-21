@@ -113,7 +113,11 @@ async def test_google_play_ranged_pages_backward_and_filters():
 
 
 @pytest.mark.asyncio
-async def test_google_play_ranged_stops_at_max_count():
+async def test_google_play_ranged_ignores_max_count():
+    """max_count is the "give me the newest N" setting for an unranged
+    pull — once a date range is set there's no way to know in advance
+    how many reviews fall in it, so the small per-source default must
+    not silently truncate a ranged collection."""
     from app.models import Source, SourceType
     from app.services.collectors.google_play import GooglePlayCollector
 
@@ -121,10 +125,10 @@ async def test_google_play_ranged_stops_at_max_count():
     collector = GooglePlayCollector(src)
     page1 = [_gp_item("r1", datetime(2024, 6, 1)), _gp_item("r2", datetime(2024, 6, 2))]
 
-    with patch("google_play_scraper.reviews", MagicMock(return_value=(page1, MagicMock(token="more")))):
+    with patch("google_play_scraper.reviews", MagicMock(return_value=(page1, MagicMock(token=None)))):
         items = [i async for i in collector.collect(from_date=date(2024, 1, 1))]
 
-    assert len(items) == 1
+    assert len(items) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +189,33 @@ async def test_app_store_most_recent_early_stop_on_date_range():
     # Only page 1 of mostRecent (early-stopped) + page 1 of mostHelpful
     # (empty, so it stops immediately too) — never reaches mostRecent page 2.
     assert not any("mostRecent" in u and "page=2" in u for u in calls)
+
+
+@pytest.mark.asyncio
+async def test_app_store_ranged_ignores_max_count():
+    from app.models import Source, SourceType
+    from app.services.collectors.app_store import AppStoreCollector
+
+    src = Source(type=SourceType.app_store, label="s", config={"app_id": 123, "max_count": 1})
+    collector = AppStoreCollector(src)
+    page1 = {"feed": {"entry": [
+        _as_entry("a1", "2024-06-05T00:00:00-00:00"),
+        _as_entry("a2", "2024-06-04T00:00:00-00:00"),
+    ]}}
+    empty = {"feed": {}}
+
+    async def _fake_get(self, url, *a, **kw):
+        if "mostRecent" in url and "page=1" in url:
+            return _FakeResp(page1)
+        return _FakeResp(empty)
+
+    with patch("httpx.AsyncClient.get", _fake_get):
+        items = [
+            i async for i in collector.collect(from_date=date(2024, 6, 1), to_date=date(2024, 6, 30))
+        ]
+
+    # Both reviews are in range; max_count=1 must not truncate a ranged pull.
+    assert sorted(i.external_id for i in items) == ["a1", "a2"]
 
 
 # ---------------------------------------------------------------------------

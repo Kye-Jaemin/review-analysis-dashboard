@@ -101,10 +101,14 @@ class GooglePlayCollector(CollectorBase):
         # continuation_token. Stop once a page's oldest review is already
         # before from_date (everything after is only older still), or a
         # safety cap is hit, so an open-ended from_date can't run away.
+        #
+        # max_count itself does NOT apply here — it's the user's "give me
+        # the newest N" setting for the unranged flow above, and there's
+        # no way to know in advance how many reviews a given date window
+        # holds. The real safety bound is _MAX_PAGES × _PAGE_SIZE.
         _PAGE_SIZE = 200
         _MAX_PAGES = 25  # ~5000 reviews scanned, worst case
         token = None
-        emitted = 0
         for _ in range(_MAX_PAGES):
             def _run(tok=token):
                 return gp_reviews(
@@ -123,9 +127,6 @@ class GooglePlayCollector(CollectorBase):
                     oldest_in_batch = posted
                 if in_date_range(posted, from_date, to_date):
                     yield self._to_item(item)
-                    emitted += 1
-                    if emitted >= max_count:
-                        return
 
             if (
                 from_date is not None

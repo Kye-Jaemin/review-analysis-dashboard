@@ -106,6 +106,12 @@ class AppStoreCollector(CollectorBase):
                 "Delete and re-add the source."
             )
         max_count = int(self.config.get("max_count", 500))
+        # max_count is the "give me the newest N" setting for an unranged
+        # collection — once a date range is set there's no way to know in
+        # advance how many reviews fall in it, so it no longer applies.
+        # The real safety bound becomes _MAX_PAGE × 2 sorts, same as
+        # Apple's own practical ceiling on this feed (see comment below).
+        ranged = from_date is not None or to_date is not None
 
         # Apple tightened the public /customerreviews RSS endpoint sometime
         # in 2026 — even huge apps like WhatsApp now return at most ~100
@@ -124,11 +130,11 @@ class AppStoreCollector(CollectorBase):
         ) as client:
             first_pass_first_page_was_empty = False
             for sort_idx, sort in enumerate(("mostRecent", "mostHelpful")):
-                if emitted >= max_count:
+                if not ranged and emitted >= max_count:
                     break
                 pages_with_reviews_this_sort = 0
                 for page in range(1, _MAX_PAGE + 1):
-                    if emitted >= max_count:
+                    if not ranged and emitted >= max_count:
                         break
                     url = (
                         f"https://itunes.apple.com/{country}/rss/customerreviews/"
@@ -166,7 +172,7 @@ class AppStoreCollector(CollectorBase):
                     new_this_page = 0
                     oldest_on_page: Optional[datetime] = None
                     for e in page_reviews:
-                        if emitted >= max_count:
+                        if not ranged and emitted >= max_count:
                             break
                         ext_id_raw = _label(e.get("id"))
                         if not ext_id_raw:

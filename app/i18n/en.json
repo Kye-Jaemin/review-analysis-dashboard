@@ -154,7 +154,7 @@
     "collect": "Start collection",
     "collecting": "Collecting…",
     "collect_range": "Collect for a date range",
-    "collect_range_hint": "Leave either side blank for an open-ended range. Each collector pages back as far as it reasonably can to reach it.",
+    "collect_range_hint": "Leave either side blank for an open-ended range. Max items doesn't apply here — each collector pages back as far as it reasonably can to reach the whole range.",
     "collect_range_web_unsupported": "Custom URL sources can't parse a review date, so this will behave like a normal collection.",
     "from_date": "From",
     "to_date": "To",
