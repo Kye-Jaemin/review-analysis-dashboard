@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
-from typing import AsyncIterator
+from datetime import date, datetime
+from typing import AsyncIterator, Optional
 
 import httpx
 
-from app.services.collectors.base import CollectedItem, CollectorBase, json_safe
+from app.services.collectors.base import CollectedItem, CollectorBase, in_date_range, json_safe
 
 # Apple's RSS endpoint returns up to 50 reviews per page, pages 1–10.
 _RSS_URL = "https://itunes.apple.com/{country}/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/json"
@@ -95,7 +95,9 @@ class AppStoreCollector(CollectorBase):
             })
         return out
 
-    async def collect(self) -> AsyncIterator[CollectedItem]:
+    async def collect(
+        self, from_date: Optional[date] = None, to_date: Optional[date] = None
+    ) -> AsyncIterator[CollectedItem]:
         country = (self.config.get("country") or "us").lower()
         app_id = self.config.get("app_id")
         if not app_id:
@@ -162,6 +164,7 @@ class AppStoreCollector(CollectorBase):
                         break
 
                     new_this_page = 0
+                    oldest_on_page: Optional[datetime] = None
                     for e in page_reviews:
                         if emitted >= max_count:
                             break
@@ -175,6 +178,15 @@ class AppStoreCollector(CollectorBase):
                         if ext_id_raw in seen_ids:
                             continue
                         seen_ids.add(ext_id_raw)
+                        new_this_page += 1
+
+                        posted_at = _parse_dt(_label(e.get("updated")))
+                        if posted_at is not None and (
+                            oldest_on_page is None or posted_at < oldest_on_page
+                        ):
+                            oldest_on_page = posted_at
+                        if not in_date_range(posted_at, from_date, to_date):
+                            continue
 
                         title = _label(e.get("title"))
                         content = _label(e.get("content"))
@@ -185,7 +197,6 @@ class AppStoreCollector(CollectorBase):
                             rating = float(rating_str) if rating_str else None
                         except ValueError:
                             rating = None
-                        posted_at = _parse_dt(_label(e.get("updated")))
 
                         yield CollectedItem(
                             external_id=str(ext_id_raw),
@@ -197,12 +208,22 @@ class AppStoreCollector(CollectorBase):
                             raw=json_safe(e),
                         )
                         emitted += 1
-                        new_this_page += 1
                     pages_with_reviews_this_sort += 1
                     if new_this_page == 0:
                         # All reviews on this page were already seen via the
                         # previous sortBy pass; Apple isn't giving us anything
                         # new for this sort, stop and try the next one.
+                        break
+                    # mostRecent is chronological — once this whole page is
+                    # already older than from_date, every further page is
+                    # only older still, so keep going is pointless. (Not
+                    # applied to mostHelpful, which isn't time-ordered.)
+                    if (
+                        sort == "mostRecent"
+                        and from_date is not None
+                        and oldest_on_page is not None
+                        and oldest_on_page.date() < from_date
+                    ):
                         break
 
             # If neither sort returned anything on page 1, fail loudly so
@@ -217,4 +238,5 @@ class AppStoreCollector(CollectorBase):
                     f"doesn't serve them for this app/store. Try country=gb (UK) "
                     f"or jp (Japan), which often work when US/CA/AU don't."
                 )
+
 

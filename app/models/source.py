@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import enum
+from datetime import date as date_
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import JSON, DateTime, Enum as SAEnum, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Date, DateTime, Enum as SAEnum, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -59,5 +60,11 @@ class CollectionJob(Base):
     fetched_count: Mapped[int] = mapped_column(Integer, default=0)
     new_count: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Optional date-range filter this run was scoped to (see
+    # app/services/collectors — each collector best-effort filters/paginates
+    # by posted_at when these are set). NULL/NULL means "no range, just the
+    # newest max_count items" — the original, unfiltered behaviour.
+    from_date: Mapped[Optional[date_]] = mapped_column(Date, nullable=True)
+    to_date: Mapped[Optional[date_]] = mapped_column(Date, nullable=True)
 
     source: Mapped[Source] = relationship(back_populates="jobs")

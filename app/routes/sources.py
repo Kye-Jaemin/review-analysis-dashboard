@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -12,6 +12,7 @@ from app.db import AsyncSessionLocal, get_session
 from app.jobs import registry
 from app.models import CollectionJob, CollectionStatus, Investigation, Review, Source, SourceType
 from app.services.collectors import COLLECTORS, get_collector
+from app.services.collectors.base import in_date_range
 from app.templating import render
 
 router = APIRouter()
@@ -124,7 +125,13 @@ async def delete_source(src_id: int, session: AsyncSession = Depends(get_session
     return {"ok": True}
 
 
-async def _run_collection(job_id: str, source_id: int, db_job_id: int) -> None:
+async def _run_collection(
+    job_id: str,
+    source_id: int,
+    db_job_id: int,
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+) -> None:
     job = registry.get(job_id)
     if not job:
         return
@@ -138,7 +145,14 @@ async def _run_collection(job_id: str, source_id: int, db_job_id: int) -> None:
 
             fetched = 0
             new_count = 0
-            async for item in collector.collect():
+            async for item in collector.collect(from_date=from_date, to_date=to_date):
+                # Safety net — each collector already filters/paginates by
+                # the range itself, but a stray item slipping through
+                # (or a collector that doesn't support ranging at all)
+                # shouldn't silently widen the result. An item with no
+                # posted_at can't be judged either way, so it still passes.
+                if not in_date_range(item.posted_at, from_date, to_date):
+                    continue
                 fetched += 1
                 exists = (
                     await session.execute(
@@ -204,18 +218,42 @@ async def _run_collection(job_id: str, source_id: int, db_job_id: int) -> None:
             pass
 
 
+def _parse_date(s: Optional[str]) -> Optional[date]:
+    """Tolerant date parser — an HTML <input type="date"> left empty
+    submits "" (not omitted), which date.fromisoformat() rejects."""
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        raise HTTPException(422, f"invalid date '{s}' — expected YYYY-MM-DD")
+
+
 @router.post("/sources/{src_id}/collect")
 async def start_collection(
     src_id: int,
     request: Request,
     background_tasks: BackgroundTasks,
+    from_date: Optional[str] = Form(None),
+    to_date: Optional[str] = Form(None),
     session: AsyncSession = Depends(get_session),
 ):
     src = await session.get(Source, src_id)
     if not src:
         raise HTTPException(404)
 
-    db_job = CollectionJob(source_id=src.id, status=CollectionStatus.running)
+    from_date_v = _parse_date(from_date)
+    to_date_v = _parse_date(to_date)
+    if from_date_v and to_date_v and from_date_v > to_date_v:
+        raise HTTPException(422, "from_date must be on or before to_date")
+
+    db_job = CollectionJob(
+        source_id=src.id,
+        status=CollectionStatus.running,
+        from_date=from_date_v,
+        to_date=to_date_v,
+    )
     session.add(db_job)
     await session.commit()
     await session.refresh(db_job)
@@ -225,7 +263,9 @@ async def start_collection(
     job.status = "pending"
     job.total = int(src.config.get("max_count") or src.config.get("max_submissions") or 100)
 
-    background_tasks.add_task(_run_collection, job.id, src.id, db_job.id)
+    background_tasks.add_task(
+        _run_collection, job.id, src.id, db_job.id, from_date_v, to_date_v
+    )
     registry.prune()
 
     return render(request, "partials/job_progress.html", job=job)

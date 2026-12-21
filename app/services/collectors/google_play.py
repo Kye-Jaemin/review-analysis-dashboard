@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
-from typing import AsyncIterator
+from datetime import date, datetime
+from typing import AsyncIterator, Optional
 
-from app.services.collectors.base import CollectedItem, CollectorBase, json_safe
+from app.services.collectors.base import CollectedItem, CollectorBase, in_date_range, json_safe
 
 
 class GooglePlayCollector(CollectorBase):
@@ -48,7 +48,28 @@ class GooglePlayCollector(CollectorBase):
             })
         return out[:15]
 
-    async def collect(self) -> AsyncIterator[CollectedItem]:
+    def _parse_posted(self, raw) -> Optional[datetime]:
+        if isinstance(raw, str):
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except Exception:
+                return None
+        return raw
+
+    def _to_item(self, item: dict) -> CollectedItem:
+        return CollectedItem(
+            external_id=str(item.get("reviewId")),
+            text=item.get("content") or "",
+            author=item.get("userName"),
+            posted_at=self._parse_posted(item.get("at")),
+            rating=float(item["score"]) if item.get("score") is not None else None,
+            url=None,
+            raw=json_safe({k: v for k, v in item.items() if k != "userImage"}),
+        )
+
+    async def collect(
+        self, from_date: Optional[date] = None, to_date: Optional[date] = None
+    ) -> AsyncIterator[CollectedItem]:
         from google_play_scraper import Sort, reviews as gp_reviews
 
         app_id = self.config.get("app_id")
@@ -61,26 +82,57 @@ class GooglePlayCollector(CollectorBase):
         lang = self.config.get("lang", "en")
         max_count = int(self.config.get("max_count", 500))
 
-        def _run():
-            result, _ = gp_reviews(
-                app_id, lang=lang, country=country, sort=Sort.NEWEST, count=max_count,
-            )
-            return result
+        if from_date is None and to_date is None:
+            # Original, unranged behaviour: a single newest-first call.
+            def _run():
+                result, _ = gp_reviews(
+                    app_id, lang=lang, country=country, sort=Sort.NEWEST, count=max_count,
+                )
+                return result
 
-        items = await asyncio.to_thread(_run)
-        for item in items or []:
-            posted = item.get("at")
-            if isinstance(posted, str):
-                try:
-                    posted = datetime.fromisoformat(posted.replace("Z", "+00:00"))
-                except Exception:
-                    posted = None
-            yield CollectedItem(
-                external_id=str(item.get("reviewId")),
-                text=item.get("content") or "",
-                author=item.get("userName"),
-                posted_at=posted,
-                rating=float(item["score"]) if item.get("score") is not None else None,
-                url=None,
-                raw=json_safe({k: v for k, v in item.items() if k != "userImage"}),
-            )
+            items = await asyncio.to_thread(_run)
+            for item in items or []:
+                yield self._to_item(item)
+            return
+
+        # Date-ranged: the library's reviews are newest-first, and
+        # max_count alone would only ever reach the most recent window —
+        # an older from_date needs us to keep paging backward via
+        # continuation_token. Stop once a page's oldest review is already
+        # before from_date (everything after is only older still), or a
+        # safety cap is hit, so an open-ended from_date can't run away.
+        _PAGE_SIZE = 200
+        _MAX_PAGES = 25  # ~5000 reviews scanned, worst case
+        token = None
+        emitted = 0
+        for _ in range(_MAX_PAGES):
+            def _run(tok=token):
+                return gp_reviews(
+                    app_id, lang=lang, country=country, sort=Sort.NEWEST,
+                    count=_PAGE_SIZE, continuation_token=tok,
+                )
+
+            batch, token = await asyncio.to_thread(_run)
+            if not batch:
+                break
+
+            oldest_in_batch: Optional[datetime] = None
+            for item in batch:
+                posted = self._parse_posted(item.get("at"))
+                if posted is not None and (oldest_in_batch is None or posted < oldest_in_batch):
+                    oldest_in_batch = posted
+                if in_date_range(posted, from_date, to_date):
+                    yield self._to_item(item)
+                    emitted += 1
+                    if emitted >= max_count:
+                        return
+
+            if (
+                from_date is not None
+                and oldest_in_batch is not None
+                and oldest_in_batch.date() < from_date
+            ):
+                break
+            if getattr(token, "token", None) is None:
+                break
+

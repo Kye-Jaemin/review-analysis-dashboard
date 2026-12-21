@@ -221,6 +221,12 @@
             </span>
             <span>·</span>
             <span>{{ last.new_count }} new / {{ last.fetched_count }} fetched</span>
+            {% if last.from_date or last.to_date %}
+              <span>·</span>
+              <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700" title="{{ t('sources.collect_range') }}">
+                📅 {{ last.from_date or '…' }} ~ {{ last.to_date or '…' }}
+              </span>
+            {% endif %}
             {% if last.error %}
               <div class="basis-full text-red-600 mt-1 truncate" title="{{ last.error }}">⚠ {{ last.error[:140] }}</div>
             {% endif %}
@@ -233,13 +239,43 @@
         <div class="text-2xl font-bold text-gray-900 leading-none tabular-nums">{{ '{:,}'.format(review_counts.get(src.id, 0)) }}</div>
         <div class="text-[10px] text-gray-500 mt-1">{{ t('dashboard.card_total_reviews') }}</div>
       </div>
-      <div class="flex gap-2 shrink-0">
+      <div class="flex gap-2 shrink-0 items-start">
         <form method="post" action="/sources/{{ src.id }}/collect"
               hx-post="/sources/{{ src.id }}/collect"
               hx-target="#job-area-{{ src.id }}"
               hx-swap="innerHTML">
           <button type="submit" class="bg-blue-600 text-white text-sm px-3 py-1.5 rounded hover:bg-blue-700">{{ t('sources.collect') }}</button>
         </form>
+        <details class="relative">
+          <summary class="list-none cursor-pointer text-xs text-gray-500 hover:text-blue-600 hover:border-blue-300 border border-gray-300 rounded px-2 py-1.5 select-none"
+                    title="{{ t('sources.collect_range') }}">
+            📅
+          </summary>
+          <form method="post" action="/sources/{{ src.id }}/collect"
+                hx-post="/sources/{{ src.id }}/collect"
+                hx-target="#job-area-{{ src.id }}"
+                hx-swap="innerHTML"
+                class="absolute right-0 z-10 mt-1 bg-white border border-gray-200 rounded shadow-lg p-3 w-64 space-y-2">
+            <div class="text-xs font-medium text-gray-700">{{ t('sources.collect_range') }}</div>
+            <div class="text-[11px] text-gray-500">{{ t('sources.collect_range_hint') }}</div>
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="text-[11px] text-gray-500 block">{{ t('sources.from_date') }}</label>
+                <input type="date" name="from_date" class="w-full border rounded px-2 py-1 text-sm">
+              </div>
+              <div>
+                <label class="text-[11px] text-gray-500 block">{{ t('sources.to_date') }}</label>
+                <input type="date" name="to_date" class="w-full border rounded px-2 py-1 text-sm">
+              </div>
+            </div>
+            {% if src.type.value == 'web' %}
+              <div class="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded p-1.5">
+                {{ t('sources.collect_range_web_unsupported') }}
+              </div>
+            {% endif %}
+            <button type="submit" class="w-full bg-blue-600 text-white text-sm px-3 py-1.5 rounded hover:bg-blue-700">{{ t('sources.collect') }}</button>
+          </form>
+        </details>
         <form method="post" action="/sources/{{ src.id }}/delete"
               onsubmit="return confirm('{{ t('common.confirm_delete') }}');">
           <button type="submit" class="text-red-600 text-sm px-3 py-1.5 hover:bg-red-50 rounded">{{ t('common.delete') }}</button>

@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import time
 import urllib.robotparser
-from datetime import datetime
+from datetime import date
 from typing import AsyncIterator, Optional
 from urllib.parse import urlparse
 
@@ -126,7 +126,15 @@ def _parse_rating(s: Optional[str]) -> Optional[float]:
 
 
 class WebCollector(CollectorBase):
-    async def collect(self) -> AsyncIterator[CollectedItem]:
+    async def collect(
+        self, from_date: Optional[date] = None, to_date: Optional[date] = None
+    ) -> AsyncIterator[CollectedItem]:
+        # Date-range scoping isn't supported here: scraped items don't carry
+        # a parsed posted_at (date_selector only captures a raw display
+        # string into raw.raw_date, not a real datetime — see
+        # _extract_with_selectors), so there's nothing to filter or
+        # paginate by. from_date/to_date are accepted for interface
+        # compatibility with the other collectors and otherwise ignored.
         urls: list[str] = self.config.get("urls") or []
         dynamic = bool(self.config.get("dynamic"))
         wait_for = self.config.get("wait_for") or ""

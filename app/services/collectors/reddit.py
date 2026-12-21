@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime
-from typing import AsyncIterator
+from datetime import date, datetime
+from typing import AsyncIterator, Optional
 
 from app.config import settings
-from app.services.collectors.base import CollectedItem, CollectorBase, json_safe
+from app.services.collectors.base import CollectedItem, CollectorBase, in_date_range, json_safe
 
 
 def _make_reddit():
@@ -58,7 +58,9 @@ class RedditCollector(CollectorBase):
         except Exception as e:
             return [{"id": "_error", "title": "Reddit search failed", "subtitle": str(e), "icon_url": None, "config": {}}]
 
-    async def collect(self) -> AsyncIterator[CollectedItem]:
+    async def collect(
+        self, from_date: Optional[date] = None, to_date: Optional[date] = None
+    ) -> AsyncIterator[CollectedItem]:
         subreddit_name = self.config["subreddit"]
         sort = self.config.get("sort", "new")
         time_filter = self.config.get("time_filter", "year")
@@ -66,6 +68,14 @@ class RedditCollector(CollectorBase):
         max_submissions = int(self.config.get("max_submissions") or self.config.get("max_count") or 500)
         include_comments = bool(self.config.get("include_comments", True))
         max_comments = int(self.config.get("max_comments_per_submission", 20))
+        ranged = from_date is not None or to_date is not None
+        if ranged:
+            # listing limit alone wouldn't help reach an older from_date —
+            # Reddit's own listing endpoints cap out around 1000 regardless
+            # of what we ask for, so push toward that cap and rely on the
+            # early-stop below (sort == "new") to bail out sooner when
+            # possible rather than always walking the full 1000.
+            max_submissions = max(max_submissions, 1000)
 
         # The previous version built ALL items into a list in a single
         # thread call, then yielded them after the fact — so the
@@ -102,42 +112,63 @@ class RedditCollector(CollectorBase):
                     fut.result()
 
                 for submission in listing:
-                    body = (submission.title or "")
-                    if submission.selftext:
-                        body = body + "\n\n" + submission.selftext
-                    _put({
-                        "kind": "submission",
-                        "external_id": f"t3_{submission.id}",
-                        "text": body.strip(),
-                        "author": str(submission.author) if submission.author else None,
-                        "posted_at": datetime.utcfromtimestamp(submission.created_utc),
-                        "url": f"https://reddit.com{submission.permalink}",
-                        "raw": {
-                            "score": submission.score,
-                            "num_comments": submission.num_comments,
-                            "title": submission.title,
-                        },
-                    })
+                    submission_posted = datetime.utcfromtimestamp(submission.created_utc)
+                    submission_in_range = in_date_range(submission_posted, from_date, to_date)
+                    if submission_in_range:
+                        body = (submission.title or "")
+                        if submission.selftext:
+                            body = body + "\n\n" + submission.selftext
+                        _put({
+                            "kind": "submission",
+                            "external_id": f"t3_{submission.id}",
+                            "text": body.strip(),
+                            "author": str(submission.author) if submission.author else None,
+                            "posted_at": submission_posted,
+                            "url": f"https://reddit.com{submission.permalink}",
+                            "raw": {
+                                "score": submission.score,
+                                "num_comments": submission.num_comments,
+                                "title": submission.title,
+                            },
+                        })
 
-                    if include_comments and max_comments > 0:
-                        try:
-                            submission.comments.replace_more(limit=0)
-                            comments = submission.comments.list()[:max_comments]
-                        except Exception:
-                            comments = []
-                        for c in comments:
-                            if not getattr(c, "body", None):
-                                continue
-                            _put({
-                                "kind": "comment",
-                                "external_id": f"t1_{c.id}",
-                                "text": c.body,
-                                "author": str(c.author) if c.author else None,
-                                "posted_at": datetime.utcfromtimestamp(c.created_utc),
-                                "url": f"https://reddit.com{submission.permalink}{c.id}/",
-                                "raw": {"score": c.score, "parent_submission": submission.id},
-                            })
-                    time.sleep(0.5)
+                        if include_comments and max_comments > 0:
+                            try:
+                                submission.comments.replace_more(limit=0)
+                                comments = submission.comments.list()[:max_comments]
+                            except Exception:
+                                comments = []
+                            for c in comments:
+                                if not getattr(c, "body", None):
+                                    continue
+                                comment_posted = datetime.utcfromtimestamp(c.created_utc)
+                                if not in_date_range(comment_posted, from_date, to_date):
+                                    continue
+                                _put({
+                                    "kind": "comment",
+                                    "external_id": f"t1_{c.id}",
+                                    "text": c.body,
+                                    "author": str(c.author) if c.author else None,
+                                    "posted_at": comment_posted,
+                                    "url": f"https://reddit.com{submission.permalink}{c.id}/",
+                                    "raw": {"score": c.score, "parent_submission": submission.id},
+                                })
+                        time.sleep(0.5)
+
+                    # `.new()` is guaranteed descending by creation time, so
+                    # once we're past from_date every further submission is
+                    # only older — keep paging through the (already-raised)
+                    # listing limit instead would just burn through Reddit's
+                    # rate limit for nothing. Not valid for top/hot/search,
+                    # which aren't strictly chronological.
+                    if (
+                        sort == "new"
+                        and not search_query
+                        and from_date is not None
+                        and submission_posted.date() < from_date
+                    ):
+                        break
+
             except Exception as e:
                 # Surface the failure to the async side rather than
                 # silently exiting and leaving the consumer waiting.
