@@ -157,6 +157,21 @@ def _strip_fences(s: str) -> str:
     return s.strip()
 
 
+_DOT_VARIANTS = str.maketrans({"ㆍ": "·", "・": "·", "•": "·", "‧": "·"})
+
+
+def _path_segments(path: str) -> list[str]:
+    """Split on '>' into comparable segments: whitespace-collapsed,
+    case-folded, and with look-alike middle dots unified, so the LLM
+    retyping a name slightly differently still compares equal."""
+    out = []
+    for part in (path or "").translate(_DOT_VARIANTS).split(">"):
+        seg = " ".join(part.split()).casefold()
+        if seg:
+            out.append(seg)
+    return out
+
+
 def _find_leaf_by_path(rows: list[Category], path: str) -> Optional[Category]:
     if not path:
         return None
@@ -165,6 +180,24 @@ def _find_leaf_by_path(rows: list[Category], path: str) -> Optional[Category]:
     if path_norm in by_path:
         cand = by_path[path_norm]
         return cand
+
+    # The LLM doesn't always echo the full path: it drops the root, skips
+    # a level, or — when a node's own name contains " > " — answers with
+    # just that name. Accept the answer when its trailing segments
+    # identify exactly one category; an ambiguous tail falls through.
+    want = _path_segments(path)
+    row_segs = [(r, _path_segments(r.path)) for r in rows]
+    exact = [r for r, segs in row_segs if segs == want]
+    if exact:
+        return exact[0]
+    for k in range(len(want), 0, -1):
+        tail = want[-k:]
+        hits = [r for r, segs in row_segs if segs[-k:] == tail]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            break
+
     # fuzzy: last segment match
     last = path_norm.split(" > ")[-1].lower()
     for r in rows:
