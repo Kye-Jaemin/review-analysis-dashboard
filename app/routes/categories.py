@@ -1,13 +1,14 @@
-from typing import Optional
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db import get_session
 from app.models.category import Category
+from app.services.category_reviews import extract_category_reasons, list_category_reviews
 from app.templating import render
 
 router = APIRouter()
@@ -110,3 +111,67 @@ async def delete_category(cat_id: int, session: AsyncSession = Depends(get_sessi
     await session.delete(cat)
     await session.commit()
     return {"ok": True}
+
+
+# ----------------------------------------------------------------------------
+# Drill-down: the reviews behind a category, and why they feel that way
+# ----------------------------------------------------------------------------
+
+
+@router.get("/api/categories/{cat_id}/reviews")
+async def category_reviews(
+    cat_id: int,
+    investigation_id: Optional[int] = None,
+    sentiment: List[str] = Query(default_factory=list),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_session),
+):
+    """Reviews classified into this manual category. Pass the active
+    card's investigation_id so the list matches the dashboard's counts
+    (which are per-card); `sentiment` may repeat to select several bands."""
+    data = await list_category_reviews(
+        session,
+        category_id=cat_id,
+        investigation_id=investigation_id,
+        sentiments=[s for s in sentiment if s],
+        limit=limit,
+        offset=offset,
+    )
+    if data is None:
+        raise HTTPException(404, "category not found")
+    return data
+
+
+class CategoryReasonsBody(BaseModel):
+    band: str = Field(..., pattern="^(positive|negative)$")
+    investigation_id: Optional[int] = None
+    model: Optional[str] = None
+    force: bool = False
+
+
+@router.post("/api/categories/{cat_id}/reasons")
+async def category_reasons(
+    cat_id: int,
+    body: CategoryReasonsBody,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    """LLM extraction of what people like / dislike within this category."""
+    try:
+        data = await extract_category_reasons(
+            session,
+            category_id=cat_id,
+            investigation_id=body.investigation_id,
+            band=body.band,
+            summary_lang=getattr(request.state, "lang", "en"),
+            model=body.model,
+            force=body.force,
+        )
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+    except Exception as e:  # noqa: BLE001 — LLM/JSON failures surface as a message
+        raise HTTPException(502, f"reason extraction failed: {e}")
+    if data is None:
+        raise HTTPException(404, "category not found")
+    return data

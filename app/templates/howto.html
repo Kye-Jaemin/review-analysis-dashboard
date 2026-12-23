@@ -257,6 +257,7 @@
 <ul>
   <li><strong>루트 카테고리별 감성 도넛 + 범례</strong></li>
   <li><strong>카테고리별 도넛</strong> + 우측 범례 (각 leaf 의 5밴드 미니바 + 카운트)</li>
+  <li><strong>카테고리 클릭 → 리뷰 보기 (NEW)</strong>: 범례나 표의 카테고리를 클릭하면 그 카테고리로 분류된 리뷰 목록이 열림 (요약 + 원문 펼치기 + 원문 링크, 감성 필터, 50건씩 더 보기). 상단의 <strong>👍 좋아하는 이유 / 👎 싫어하는 이유 분석</strong> 버튼을 누르면 LLM이 해당 감성의 리뷰를 읽고 원인별로 묶어 건수와 함께 보여줌 (액세스 코드 필요, 30분 캐시). 원인마다 해당 리뷰를 펼쳐볼 수 있음</li>
   <li>활성 카드에 수동 분류 결과가 없으면 (즉, 자동 모드만 돌렸음): <strong>"수동 분류 결과가 없습니다" 안내 + 분석 페이지로 deep link</strong> (소스 + root + manual mode + mode=all 미리 채워짐)</li>
 </ul>
 
@@ -735,6 +736,7 @@ want your own taxonomy:</p>
 <ul>
   <li><strong>Sentiment-by-root doughnut</strong> + legend</li>
   <li><strong>By-category doughnut</strong> + side legend (each leaf's 5-band mini-bar + count)</li>
+  <li><strong>Click a category → read its reviews (NEW)</strong>: clicking a category in the legend or table opens the reviews classified into it (summary + expandable original + source link, sentiment filter, 50 at a time). The <strong>👍 why people like it / 👎 why people dislike it</strong> buttons have the LLM read that side's reviews and group them into causes with counts (access code required, cached for 30 minutes); each cause expands to its reviews.</li>
   <li>If the active manual card has no manual classification yet: an actionable empty state with a "<strong>Run in manual mode</strong>" deep link (sources + roots + manual + mode=all pre-filled)</li>
 </ul>
 

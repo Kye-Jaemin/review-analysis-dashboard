@@ -566,6 +566,118 @@ def _cap_counts(reasons: list[dict], simple: dict, sample_size: int) -> tuple[li
 # ============================================================================
 
 
+async def reasons_from_sample(
+    sample: list[dict],
+    *,
+    subject: str,
+    category_name: str,
+    category_description: Optional[str],
+    band: str,
+    summary_lang: str,
+    model: Optional[str],
+) -> dict:
+    """LLM call + cleanup for one already-fetched review sample.
+
+    Shared by the vendor strength/weakness flow below and the manual
+    category flow (app/services/category_reviews.py) so both get the
+    same count/ID invariants. `subject` is whatever the reviews are
+    about (a vendor name, an investigation card label).
+
+    Returns {"reasons", "simple_responses", "model"}.
+    """
+    chosen_model = (model or settings.ANTHROPIC_MODEL).strip()
+    if chosen_model not in settings.allowed_models:
+        chosen_model = settings.ANTHROPIC_MODEL
+
+    llm_out = await _call_claude(
+        sample,
+        vendor_display=subject,
+        category_name=category_name,
+        category_description=category_description,
+        band=band,
+        summary_lang=summary_lang,
+        model=chosen_model,
+    )
+    # Drop hallucinated review_ids + dedup across buckets BEFORE cap so
+    # the counts we trust match the IDs we'll later expand against.
+    sample_ids = {r["id"] for r in sample}
+    san_reasons, san_simple = _sanitize_review_ids(
+        llm_out["reasons"], llm_out["simple_responses"], sample_ids
+    )
+    # Sweep up the LEFTOVER: reviews the LLM didn't slot into any causal
+    # reason OR the simple bucket. The prompt asks for "every review at
+    # most once" (≤ sample_size) — in practice the model leaves a small
+    # remainder behind, which made the on-screen totals not add up
+    # (표본 74 = 인과 44 + 단순 26 + 잉여 4). By definition these are
+    # outcome-only reviews — the LLM saw them but couldn't extract a
+    # causal mechanism — so they belong in simple_responses. Iterate
+    # the original sample (not the set) to preserve display order.
+    assigned_ids: set[int] = set()
+    for r in san_reasons:
+        assigned_ids.update(r.get("review_ids", []))
+    assigned_ids.update(san_simple.get("review_ids", []))
+    leftover = [r["id"] for r in sample if r["id"] not in assigned_ids]
+    if leftover:
+        san_simple["review_ids"] = list(san_simple.get("review_ids", [])) + leftover
+    # POSITIVE-BAND POLARITY GUARD: even after the prompt rule, the LLM
+    # occasionally surfaces reasons whose own LABEL is a negation /
+    # wish / absence phrase (e.g. "특정 미량 영양소 추적기능 부재" —
+    # technically a "positive sentiment" review mentioning a missing
+    # feature, but absolutely not a working strength). Strip those out
+    # and bucket their reviews into simple_responses. Skip for negative
+    # band — that band welcomes the same vocabulary.
+    if band == "positive":
+        san_reasons, san_simple = _strip_negation_reasons_from_positive(
+            san_reasons, san_simple
+        )
+    # Truth override (bidirectional): the chart bar, the simple-box
+    # badge, and the "전체 리뷰 보기 (N)" button MUST agree on the same
+    # N. Sanitize already dropped duplicates and hallucinated IDs, so
+    # the surviving review_ids list IS the truth. Snap count to its
+    # length whenever the LLM declared anything different.
+    #
+    # Edge case: when sanitize returned 0 valid IDs (older runs / model
+    # didn't include any), we leave count alone — falling back to the
+    # LLM's self-reported count is better than rewriting it to 0.
+    for r in san_reasons:
+        ids_n = len(r.get("review_ids", []))
+        if ids_n:
+            r["count"] = ids_n
+    if san_simple.get("review_ids"):
+        san_simple["count"] = len(san_simple["review_ids"])
+    # Final cap against sample_size — defense against pathological LLMs
+    # that still over-report after sanitize.
+    capped_reasons, capped_simple = _cap_counts(
+        san_reasons, san_simple, len(sample)
+    )
+    # Hard invariant: count == len(review_ids) for every bucket.
+    # _cap_counts can reduce a `count` without trimming review_ids when
+    # the running total bumps against sample_size, which leaves the
+    # expand button ("N reviews") and the chart bar ("N") disagreeing.
+    # Truncate ids to count if count is now smaller. If count somehow
+    # ended up larger than ids (shouldn't after sync above, but
+    # defensive), trust ids.
+    for r in capped_reasons:
+        ids = r.get("review_ids", []) or []
+        cnt = int(r.get("count") or 0)
+        if cnt < len(ids):
+            r["review_ids"] = ids[:cnt]
+        elif cnt > len(ids):
+            r["count"] = len(ids)
+    sids = capped_simple.get("review_ids", []) or []
+    cnt = int(capped_simple.get("count") or 0)
+    if cnt < len(sids):
+        capped_simple["review_ids"] = sids[:cnt]
+    elif cnt > len(sids) and sids:
+        capped_simple["count"] = len(sids)
+
+    return {
+        "reasons": capped_reasons,
+        "simple_responses": capped_simple,
+        "model": chosen_model,
+    }
+
+
 async def extract_reasons(
     session: AsyncSession,
     *,
@@ -649,91 +761,18 @@ async def extract_reasons(
         _set_cached(ckey, result)
         return result
 
-    chosen_model = (model or settings.ANTHROPIC_MODEL).strip()
-    if chosen_model not in settings.allowed_models:
-        chosen_model = settings.ANTHROPIC_MODEL
-
-    llm_out = await _call_claude(
+    out = await reasons_from_sample(
         sample,
-        vendor_display=vendor.get("display") or vendor_key,
+        subject=vendor.get("display") or vendor_key,
         category_name=resolved["category_name"],
         category_description=resolved["category_description"],
         band=band,
         summary_lang=summary_lang,
-        model=chosen_model,
+        model=model,
     )
-    # Drop hallucinated review_ids + dedup across buckets BEFORE cap so
-    # the counts we trust match the IDs we'll later expand against.
-    sample_ids = {r["id"] for r in sample}
-    san_reasons, san_simple = _sanitize_review_ids(
-        llm_out["reasons"], llm_out["simple_responses"], sample_ids
-    )
-    # Sweep up the LEFTOVER: reviews the LLM didn't slot into any causal
-    # reason OR the simple bucket. The prompt asks for "every review at
-    # most once" (≤ sample_size) — in practice the model leaves a small
-    # remainder behind, which made the on-screen totals not add up
-    # (표본 74 = 인과 44 + 단순 26 + 잉여 4). By definition these are
-    # outcome-only reviews — the LLM saw them but couldn't extract a
-    # causal mechanism — so they belong in simple_responses. Iterate
-    # the original sample (not the set) to preserve display order.
-    assigned_ids: set[int] = set()
-    for r in san_reasons:
-        assigned_ids.update(r.get("review_ids", []))
-    assigned_ids.update(san_simple.get("review_ids", []))
-    leftover = [r["id"] for r in sample if r["id"] not in assigned_ids]
-    if leftover:
-        san_simple["review_ids"] = list(san_simple.get("review_ids", [])) + leftover
-    # POSITIVE-BAND POLARITY GUARD: even after the prompt rule, the LLM
-    # occasionally surfaces reasons whose own LABEL is a negation /
-    # wish / absence phrase (e.g. "특정 미량 영양소 추적기능 부재" —
-    # technically a "positive sentiment" review mentioning a missing
-    # feature, but absolutely not a working strength). Strip those out
-    # and bucket their reviews into simple_responses. Skip for negative
-    # band — that band welcomes the same vocabulary.
-    if band == "positive":
-        san_reasons, san_simple = _strip_negation_reasons_from_positive(
-            san_reasons, san_simple
-        )
-    # Truth override (bidirectional): the chart bar, the simple-box
-    # badge, and the "전체 리뷰 보기 (N)" button MUST agree on the same
-    # N. Sanitize already dropped duplicates and hallucinated IDs, so
-    # the surviving review_ids list IS the truth. Snap count to its
-    # length whenever the LLM declared anything different.
-    #
-    # Edge case: when sanitize returned 0 valid IDs (older runs / model
-    # didn't include any), we leave count alone — falling back to the
-    # LLM's self-reported count is better than rewriting it to 0.
-    for r in san_reasons:
-        ids_n = len(r.get("review_ids", []))
-        if ids_n:
-            r["count"] = ids_n
-    if san_simple.get("review_ids"):
-        san_simple["count"] = len(san_simple["review_ids"])
-    # Final cap against sample_size — defense against pathological LLMs
-    # that still over-report after sanitize.
-    capped_reasons, capped_simple = _cap_counts(
-        san_reasons, san_simple, len(sample)
-    )
-    # Hard invariant: count == len(review_ids) for every bucket.
-    # _cap_counts can reduce a `count` without trimming review_ids when
-    # the running total bumps against sample_size, which leaves the
-    # expand button ("N reviews") and the chart bar ("N") disagreeing.
-    # Truncate ids to count if count is now smaller. If count somehow
-    # ended up larger than ids (shouldn't after sync above, but
-    # defensive), trust ids.
-    for r in capped_reasons:
-        ids = r.get("review_ids", []) or []
-        cnt = int(r.get("count") or 0)
-        if cnt < len(ids):
-            r["review_ids"] = ids[:cnt]
-        elif cnt > len(ids):
-            r["count"] = len(ids)
-    sids = capped_simple.get("review_ids", []) or []
-    cnt = int(capped_simple.get("count") or 0)
-    if cnt < len(sids):
-        capped_simple["review_ids"] = sids[:cnt]
-    elif cnt > len(sids) and sids:
-        capped_simple["count"] = len(sids)
+    capped_reasons = out["reasons"]
+    capped_simple = out["simple_responses"]
+    chosen_model = out["model"]
 
     result = {
         "vendor_key": vendor_key,
