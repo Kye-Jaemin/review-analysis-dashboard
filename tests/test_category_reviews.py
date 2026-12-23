@@ -47,7 +47,10 @@ async def _seed(session):
     for i, (ext, sent, score, inv) in enumerate(plan):
         r = Review(
             source_id=src.id, external_id=ext, text=f"text {ext}",
-            posted_at=datetime(2024, 1, 1 + i), url=f"https://reddit.com/{ext}",
+            # Deliberately old: every test shares one DB, and /reviews pages
+            # newest-first, so recent rows here would push other tests'
+            # reviews off its first page.
+            posted_at=datetime(2001, 1, 1 + i), url=f"https://reddit.com/{ext}",
         )
         session.add(r)
         await session.flush()
@@ -194,4 +197,99 @@ async def test_reasons_with_no_reviews_on_that_side_skips_the_llm(app_client, mo
 @pytest.mark.asyncio
 async def test_reasons_rejects_bad_band(app_client):
     r = await app_client.post("/api/categories/1/reasons", json={"band": "sideways"})
+    assert r.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Saved reason cards
+# ---------------------------------------------------------------------------
+
+_RESULT = {
+    "band": "negative",
+    "sample_size": 2,
+    "model": "claude-haiku-4-5-20251001",
+    "reasons": [{"reason": "동기화 지연", "count": 2, "examples": ["늦음"], "review_ids": [1, 2]}],
+    "simple_responses": {"count": 0, "examples": [], "review_ids": []},
+}
+
+
+@pytest.mark.asyncio
+async def test_reason_card_save_load_and_delete(app_client):
+    from app.db import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as s:
+        k = await _seed(s)
+
+    body = {"category_id": k["cat"], "investigation_id": k["a"], "band": "negative", "result": _RESULT}
+    r = await app_client.post("/api/category-reason-cards", json=body)
+    assert r.status_code == 200
+    saved = r.json()
+    card_id = saved["saved_card_id"]
+    assert card_id and saved["saved_at"]
+    assert saved["reasons"] == _RESULT["reasons"]
+    assert saved["category_name"] == "사용성 > 동기화"
+
+    # Listed for its own card + category only — card B must not see it.
+    r = await app_client.get("/api/category-reason-cards", params={"investigation_id": k["a"]})
+    assert [(c["category_id"], c["band"]) for c in r.json()["cards"]] == [(k["cat"], "negative")]
+    r = await app_client.get(
+        "/api/category-reason-cards", params={"investigation_id": k["a"], "category_id": k["other"]}
+    )
+    assert r.json()["cards"] == []
+    r = await app_client.get("/api/category-reason-cards", params={"investigation_id": k["b"]})
+    assert r.json()["cards"] == []
+
+    # Reopening returns the same shape the live extraction does.
+    r = await app_client.get(f"/api/category-reason-cards/{card_id}")
+    assert r.status_code == 200
+    assert r.json()["sample_size"] == 2 and r.json()["band"] == "negative"
+
+    r = await app_client.delete(f"/api/category-reason-cards/{card_id}")
+    assert r.status_code == 200
+    assert (await app_client.get(f"/api/category-reason-cards/{card_id}")).status_code == 404
+    assert (await app_client.delete(f"/api/category-reason-cards/{card_id}")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_saving_again_replaces_the_card_for_that_side(app_client):
+    from app.db import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as s:
+        k = await _seed(s)
+
+    body = {"category_id": k["cat"], "investigation_id": k["a"], "band": "negative", "result": _RESULT}
+    first = (await app_client.post("/api/category-reason-cards", json=body)).json()
+
+    newer = {**_RESULT, "sample_size": 9, "reasons": [{"reason": "연동 끊김", "count": 9, "review_ids": []}]}
+    second = (await app_client.post("/api/category-reason-cards", json={**body, "result": newer})).json()
+    assert second["saved_card_id"] == first["saved_card_id"]
+    assert second["sample_size"] == 9
+    assert second["reasons"][0]["reason"] == "연동 끊김"
+
+    # The other side is its own card.
+    pos = (await app_client.post(
+        "/api/category-reason-cards", json={**body, "band": "positive", "result": {**_RESULT, "band": "positive"}}
+    )).json()
+    assert pos["saved_card_id"] != first["saved_card_id"]
+    r = await app_client.get(
+        "/api/category-reason-cards", params={"investigation_id": k["a"], "category_id": k["cat"]}
+    )
+    assert sorted(c["band"] for c in r.json()["cards"]) == ["negative", "positive"]
+
+
+@pytest.mark.asyncio
+async def test_reason_card_save_validation(app_client):
+    from app.db import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as s:
+        k = await _seed(s)
+
+    ok = {"category_id": k["cat"], "investigation_id": k["a"], "band": "negative", "result": _RESULT}
+    r = await app_client.post("/api/category-reason-cards", json={**ok, "category_id": 999999})
+    assert r.status_code == 404
+    r = await app_client.post("/api/category-reason-cards", json={**ok, "investigation_id": 999999})
+    assert r.status_code == 404
+    r = await app_client.post("/api/category-reason-cards", json={**ok, "band": "sideways"})
+    assert r.status_code == 422
+    r = await app_client.post("/api/category-reason-cards", json={**ok, "result": {"reasons": "nope"}})
     assert r.status_code == 422

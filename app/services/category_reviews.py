@@ -13,12 +13,21 @@ without one it falls back to Analysis.category_id.
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Analysis, Category, Investigation, Review, ReviewManualCategoryLink, Sentiment
+from app.models import (
+    Analysis,
+    Category,
+    CategoryReasonCard,
+    Investigation,
+    Review,
+    ReviewManualCategoryLink,
+    Sentiment,
+)
 from app.services import vendor_reasons
 
 POS_BAND = ("positive", "very_positive")
@@ -208,3 +217,118 @@ async def extract_category_reasons(
     }
     vendor_reasons._set_cached(ckey, result)
     return result
+
+
+# ----------------------------------------------------------------------------
+# Saved cards — one per (investigation, category, band)
+# ----------------------------------------------------------------------------
+
+
+def _card_scope(stmt, investigation_id: Optional[int]):
+    if investigation_id is None:
+        return stmt.where(CategoryReasonCard.investigation_id.is_(None))
+    return stmt.where(CategoryReasonCard.investigation_id == investigation_id)
+
+
+def card_to_result(card: CategoryReasonCard) -> dict:
+    """A saved card in the same shape extract_category_reasons() returns,
+    so the dashboard renders both through one code path."""
+    payload = card.reasons if isinstance(card.reasons, dict) else {}
+    return {
+        "category_id": card.category_id,
+        "category_name": card.category_name,
+        "investigation_id": card.investigation_id,
+        "band": card.band,
+        "sample_size": card.sample_size,
+        "reasons": payload.get("reasons") or [],
+        "simple_responses": payload.get("simple_responses") or {"count": 0, "examples": []},
+        "model": card.model_used,
+        "cached": False,
+        "saved_card_id": card.id,
+        "saved_at": card.updated_at.isoformat() if card.updated_at else None,
+    }
+
+
+async def list_reason_cards(
+    session: AsyncSession, *, investigation_id: Optional[int], category_id: Optional[int] = None
+) -> list[dict]:
+    """Light listing (no reasons payload) — enough to mark which
+    categories / sides already have a saved analysis."""
+    stmt = _card_scope(select(CategoryReasonCard), investigation_id)
+    if category_id is not None:
+        stmt = stmt.where(CategoryReasonCard.category_id == category_id)
+    rows = (await session.execute(stmt.order_by(CategoryReasonCard.id))).scalars().all()
+    return [
+        {
+            "id": c.id,
+            "category_id": c.category_id,
+            "band": c.band,
+            "sample_size": c.sample_size,
+            "model": c.model_used,
+            "saved_at": c.updated_at.isoformat() if c.updated_at else None,
+        }
+        for c in rows
+    ]
+
+
+async def save_reason_card(
+    session: AsyncSession,
+    *,
+    category_id: int,
+    investigation_id: Optional[int],
+    band: str,
+    result: dict,
+) -> Optional[CategoryReasonCard]:
+    """Persist an extraction result, replacing any card already saved
+    for this (investigation, category, band). None if the category or
+    card no longer exists."""
+    if band not in ("positive", "negative"):
+        raise ValueError("band must be 'positive' or 'negative'")
+    cat = await session.get(Category, category_id)
+    if cat is None:
+        return None
+    if investigation_id is not None and await session.get(Investigation, investigation_id) is None:
+        return None
+    reasons = result.get("reasons")
+    if not isinstance(reasons, list):
+        raise ValueError("result.reasons must be a list")
+    simple = result.get("simple_responses")
+    payload = {
+        "reasons": reasons,
+        "simple_responses": simple if isinstance(simple, dict) else {"count": 0, "examples": []},
+    }
+    try:
+        sample_size = int(result.get("sample_size") or 0)
+    except (TypeError, ValueError):
+        sample_size = 0
+    model_used = str(result.get("model") or "")[:100] or None
+
+    card = (
+        await session.execute(
+            _card_scope(select(CategoryReasonCard), investigation_id)
+            .where(CategoryReasonCard.category_id == category_id, CategoryReasonCard.band == band)
+            .order_by(CategoryReasonCard.id)
+        )
+    ).scalars().first()
+    if card is None:
+        card = CategoryReasonCard(
+            investigation_id=investigation_id, category_id=category_id, band=band
+        )
+        session.add(card)
+    card.category_name = (cat.path or cat.name or "")[:800]
+    card.model_used = model_used
+    card.sample_size = sample_size
+    card.reasons = payload
+    card.updated_at = datetime.utcnow()
+    await session.commit()
+    await session.refresh(card)
+    return card
+
+
+async def delete_reason_card(session: AsyncSession, card_id: int) -> bool:
+    card = await session.get(CategoryReasonCard, card_id)
+    if card is None:
+        return False
+    await session.delete(card)
+    await session.commit()
+    return True

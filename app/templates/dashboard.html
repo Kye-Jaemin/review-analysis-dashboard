@@ -1944,7 +1944,8 @@ async function setAutoCatModalSent(sent) {
 let _autoCatModalKind = 'auto';   // 'auto' | 'manual'
 let _manualCatShown = 0;
 let _manualRowSeq = 0;
-let _manualReasons = null;        // last /reasons response for the open category
+let _manualReasons = null;        // result on screen for the open category (live or saved)
+let _manualSavedCards = {};       // band -> saved-card meta for the open category
 const MANUAL_CAT_PAGE = 50;
 const MANUAL_REASON_MODELS = {{ (allowed_models or [])|tojson }};
 const MANUAL_REASON_DEFAULT_MODEL = {{ (default_model or '')|tojson }};
@@ -1957,6 +1958,8 @@ const _MT = _DASH_LANG === 'ko' ? {
   none: '이 감성에 해당하는 리뷰가 없습니다.', rerun: '다시 분석',
   simple: '원인 설명 없이 결과만 말한 리뷰', showReviews: '리뷰 보기', hideReviews: '접기',
   failed: '분석 실패', cached: '캐시',
+  save: '💾 카드로 저장', saved: '📌 저장됨', del: '삭제', delConfirm: '저장된 분석 카드를 삭제할까요?',
+  savedTip: '저장된 분석을 엽니다 (AI 호출 없음)', pinTip: '저장된 원인 분석 있음',
 } : {
   original: 'Show original', link: 'source ↗', more: 'Load more', shown: 'shown',
   like: '👍 Why people like it', dislike: '👎 Why people dislike it',
@@ -1966,6 +1969,8 @@ const _MT = _DASH_LANG === 'ko' ? {
   none: 'No reviews on this side.', rerun: 'Re-run',
   simple: 'Outcome-only reviews (no cause given)', showReviews: 'Show reviews', hideReviews: 'Hide',
   failed: 'Analysis failed', cached: 'cached',
+  save: '💾 Save as card', saved: '📌 saved', del: 'Delete', delConfirm: 'Delete this saved analysis card?',
+  savedTip: 'Opens the saved analysis (no AI call)', pinTip: 'Has a saved reason analysis',
 };
 
 async function openManualCatModal(catId) {
@@ -1974,9 +1979,103 @@ async function openManualCatModal(catId) {
   _autoCatModalCatId = catId;
   _autoCatModalSentiment = null;
   _manualReasons = null;
+  _manualSavedCards = {};
   _portalToBody('auto-cat-modal').classList.remove('hidden');
   renderManualReasonsPanel();
+  loadManualSavedCards(catId);
   await renderManualCatModal();
+}
+
+function _manualCardQs(extra) {
+  const qs = new URLSearchParams(extra || {});
+  if (activeInvestigationId) qs.append('investigation_id', activeInvestigationId);
+  return qs.toString();
+}
+
+async function loadManualSavedCards(catId) {
+  try {
+    const res = await fetch('/api/category-reason-cards?' + _manualCardQs({ category_id: catId }));
+    if (!res.ok) return;
+    const data = await res.json();
+    if (catId !== _autoCatModalCatId || _autoCatModalKind !== 'manual') return;
+    _manualSavedCards = {};
+    (data.cards || []).forEach(c => { _manualSavedCards[c.band] = c; });
+    renderManualReasonsPanel();
+  } catch (_) {}
+}
+
+// 📌 next to every category in the legend that has a saved analysis.
+async function refreshManualCatPins() {
+  const slots = document.querySelectorAll('[data-manual-cat-pin]');
+  if (!slots.length) return;
+  try {
+    const res = await fetch('/api/category-reason-cards?' + _manualCardQs());
+    if (!res.ok) return;
+    const saved = new Set(((await res.json()).cards || []).map(c => String(c.category_id)));
+    slots.forEach(el => {
+      const on = saved.has(el.dataset.manualCatPin);
+      el.textContent = on ? '📌' : '';
+      el.title = on ? _MT.pinTip : '';
+    });
+  } catch (_) {}
+}
+
+// Saved side → open the card (no LLM, no access code). Otherwise run live.
+async function showManualReasons(band) {
+  const saved = _manualSavedCards[band];
+  if (!saved) return runManualReasons(band);
+  const catId = _autoCatModalCatId;
+  renderManualReasonsPanel('loading');
+  try {
+    const res = await fetch('/api/category-reason-cards/' + saved.id);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (catId !== _autoCatModalCatId) return;
+    _manualReasons = data;
+    renderManualReasonsPanel();
+  } catch (e) {
+    if (catId !== _autoCatModalCatId) return;
+    renderManualReasonsPanel({ error: e.message || String(e) });
+  }
+}
+
+async function saveManualReasonCard() {
+  const d = _manualReasons;
+  if (!d) return;
+  const catId = _autoCatModalCatId;
+  try {
+    const res = await fetch('/api/category-reason-cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        category_id: catId, band: d.band,
+        investigation_id: activeInvestigationId || null,
+        result: d,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((data && data.detail) || ('HTTP ' + res.status));
+    if (catId !== _autoCatModalCatId) return;
+    _manualReasons = data;
+    _manualSavedCards[data.band] = { id: data.saved_card_id, band: data.band, saved_at: data.saved_at };
+    renderManualReasonsPanel();
+    refreshManualCatPins();
+  } catch (e) {
+    alert(e.message || String(e));
+  }
+}
+
+async function deleteManualReasonCard() {
+  const d = _manualReasons;
+  if (!d || !d.saved_card_id) return;
+  if (!confirm(_MT.delConfirm)) return;
+  const res = await fetch('/api/category-reason-cards/' + d.saved_card_id, { method: 'DELETE' });
+  if (!res.ok && res.status !== 404) { alert('delete failed'); return; }
+  delete _manualSavedCards[d.band];
+  // Keep the analysis on screen, now as an unsaved result.
+  _manualReasons = { ...d, saved_card_id: null, saved_at: null };
+  renderManualReasonsPanel();
+  refreshManualCatPins();
 }
 
 function _manualReviewsUrl(offset) {
@@ -2096,10 +2195,10 @@ function renderManualReasonsPanel(state) {
   const keepModel = (document.getElementById('manual-reason-model') || {}).value;
   el.innerHTML = `
     <div class="flex items-center gap-2 flex-wrap text-xs">
-      <button type="button" onclick="runManualReasons('positive')"
-              class="px-2 py-1 rounded bg-green-600 hover:bg-green-700 text-white">${_MT.like}</button>
-      <button type="button" onclick="runManualReasons('negative')"
-              class="px-2 py-1 rounded bg-red-600 hover:bg-red-700 text-white">${_MT.dislike}</button>
+      <button type="button" onclick="showManualReasons('positive')" title="${_manualSavedCards.positive ? _MT.savedTip : ''}"
+              class="px-2 py-1 rounded bg-green-600 hover:bg-green-700 text-white">${_MT.like}${_manualSavedCards.positive ? ' 📌' : ''}</button>
+      <button type="button" onclick="showManualReasons('negative')" title="${_manualSavedCards.negative ? _MT.savedTip : ''}"
+              class="px-2 py-1 rounded bg-red-600 hover:bg-red-700 text-white">${_MT.dislike}${_manualSavedCards.negative ? ' 📌' : ''}</button>
       ${modelSel}
       <span class="text-[11px] text-gray-500">${_MT.hint}</span>
     </div>
@@ -2117,7 +2216,12 @@ function _manualReasonsHtml(d) {
     <div class="flex items-center gap-2 text-xs mb-1.5">
       <span class="font-semibold text-gray-900">${title}</span>
       <span class="text-gray-500">${_MT.sample} ${(d.sample_size || 0).toLocaleString()}${_MT.count}${d.model ? ' · ' + escapeHtml(d.model) : ''}${d.cached ? ' · ' + _MT.cached : ''}</span>
-      <button type="button" onclick="runManualReasons('${d.band}', true)" class="ml-auto text-[11px] text-blue-600 hover:underline">↻ ${_MT.rerun}</button>
+      <span class="ml-auto"></span>
+      ${d.saved_card_id
+        ? `<span class="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold border border-emerald-300">${_MT.saved}${d.saved_at ? ' · ' + d.saved_at.slice(0, 10) : ''}</span>
+           <button type="button" onclick="deleteManualReasonCard()" class="text-[11px] text-red-600 hover:underline">${_MT.del}</button>`
+        : (d.sample_size ? `<button type="button" onclick="saveManualReasonCard()" class="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px]">${_MT.save}</button>` : '')}
+      <button type="button" onclick="runManualReasons('${d.band}', true)" class="text-[11px] text-blue-600 hover:underline">↻ ${_MT.rerun}</button>
     </div>`;
   if (!d.sample_size) return head + `<div class="text-xs text-gray-500 py-2">${_MT.none}</div>`;
   const rows = reasons.map((r, i) => {
@@ -2159,6 +2263,9 @@ async function runManualReasons(band, force) {
     if (catId !== _autoCatModalCatId || _autoCatModalKind !== 'manual') return;
     _manualReasons = data;
     renderManualReasonsPanel();
+    // Re-analysing a side that already has a card updates that card,
+    // so the saved answer never lags behind what's on screen.
+    if (_manualSavedCards[band] && data.sample_size) await saveManualReasonCard();
   } catch (e) {
     if (catId !== _autoCatModalCatId) return;
     renderManualReasonsPanel({ error: e.message || String(e) });
@@ -2508,6 +2615,7 @@ function renderCategory(data) {
           <div class="flex items-center gap-1.5">
             <span class="inline-block w-3 h-3 rounded-sm shrink-0" style="background:${color}"></span>
             <span class="truncate flex-1 text-gray-700" title="${escapeHtml(c.path || '—')}">${escapeHtml(c.path || '—')}</span>
+            <span class="shrink-0 text-[10px]" data-manual-cat-pin="${c.id}"></span>
             <span class="text-gray-500 shrink-0 tabular-nums">${v.toLocaleString()} (${pct(v, categoryTotal)})</span>
           </div>
           ${sentMiniBar(sents, v)}
@@ -2560,6 +2668,7 @@ function renderCategory(data) {
       </tbody>
     </table>
   `;
+  refreshManualCatPins();
 }
 
 function renderRecent(items) {

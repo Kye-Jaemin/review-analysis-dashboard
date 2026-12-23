@@ -11,6 +11,7 @@ from app.models.competitive_v3_card import CompetitiveV3Card
 from app.models.vendor_reason_card import VendorReasonCard
 from app.models.vendor_category import VendorCategory
 from app.models.vendor_category_alias import VendorCategoryAlias
+from app.models.category_reason_card import CategoryReasonCard
 
 __all__ = [
     "Source",
@@ -34,4 +35,5 @@ __all__ = [
     "VendorReasonCard",
     "VendorCategory",
     "VendorCategoryAlias",
+    "CategoryReasonCard",
 ]

@@ -8,7 +8,15 @@ from sqlalchemy.orm import selectinload
 
 from app.db import get_session
 from app.models.category import Category
-from app.services.category_reviews import extract_category_reasons, list_category_reviews
+from app.models import CategoryReasonCard
+from app.services.category_reviews import (
+    card_to_result,
+    delete_reason_card,
+    extract_category_reasons,
+    list_category_reviews,
+    list_reason_cards,
+    save_reason_card,
+)
 from app.templating import render
 
 router = APIRouter()
@@ -175,3 +183,61 @@ async def category_reasons(
     if data is None:
         raise HTTPException(404, "category not found")
     return data
+
+
+# Saved reason cards. Plain DB reads/writes — no LLM, so not gated.
+
+
+@router.get("/api/category-reason-cards")
+async def category_reason_cards(
+    investigation_id: Optional[int] = None,
+    category_id: Optional[int] = None,
+    session: AsyncSession = Depends(get_session),
+):
+    return {
+        "cards": await list_reason_cards(
+            session, investigation_id=investigation_id, category_id=category_id
+        )
+    }
+
+
+@router.get("/api/category-reason-cards/{card_id}")
+async def category_reason_card(card_id: int, session: AsyncSession = Depends(get_session)):
+    card = await session.get(CategoryReasonCard, card_id)
+    if card is None:
+        raise HTTPException(404, "card not found")
+    return card_to_result(card)
+
+
+class SaveCategoryReasonCardBody(BaseModel):
+    category_id: int
+    investigation_id: Optional[int] = None
+    band: str = Field(..., pattern="^(positive|negative)$")
+    # The blob the client got back from POST /api/categories/{id}/reasons.
+    result: dict
+
+
+@router.post("/api/category-reason-cards")
+async def save_category_reason_card(
+    body: SaveCategoryReasonCardBody, session: AsyncSession = Depends(get_session)
+):
+    try:
+        card = await save_reason_card(
+            session,
+            category_id=body.category_id,
+            investigation_id=body.investigation_id,
+            band=body.band,
+            result=body.result,
+        )
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    if card is None:
+        raise HTTPException(404, "category or card not found")
+    return card_to_result(card)
+
+
+@router.delete("/api/category-reason-cards/{card_id}")
+async def delete_category_reason_card(card_id: int, session: AsyncSession = Depends(get_session)):
+    if not await delete_reason_card(session, card_id):
+        raise HTTPException(404, "card not found")
+    return {"ok": True}

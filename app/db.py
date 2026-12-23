@@ -30,6 +30,7 @@ async def init_db() -> None:
         analysis,
         auto_category,
         category,
+        category_reason_card,
         competitive_card,
         competitive_v2_card,
         competitive_v3_card,
