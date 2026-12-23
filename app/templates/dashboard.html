@@ -171,7 +171,18 @@
       {{ t('dashboard.by_category') }}
       <span class="ml-2 text-[11px] font-normal text-gray-400">{% if lang == 'ko' %}카테고리를 클릭하면 리뷰와 원인 분석을 볼 수 있습니다{% else %}Click a category to read its reviews and analyze why{% endif %}</span>
     </div>
-    <div class="text-xs text-gray-500" id="category-total">—</div>
+    <div class="flex items-center gap-3 text-xs text-gray-500">
+      <label class="flex items-center gap-1">
+        {% if lang == 'ko' %}정렬{% else %}Sort{% endif %}
+        <select id="category-sort" onchange="setCategorySort(this.value)"
+                class="border border-gray-300 rounded px-1 py-0.5 text-xs bg-white text-gray-700">
+          <option value="count">{% if lang == 'ko' %}건수 많은 순{% else %}Most reviews{% endif %}</option>
+          <option value="positive">{% if lang == 'ko' %}긍정 비중 큰 순{% else %}Highest positive share{% endif %}</option>
+          <option value="negative">{% if lang == 'ko' %}부정 비중 큰 순{% else %}Highest negative share{% endif %}</option>
+        </select>
+      </label>
+      <span id="category-total">—</span>
+    </div>
   </div>
   <div class="flex items-center gap-4">
     <div class="w-52 h-52 shrink-0">
@@ -220,7 +231,9 @@
     </div>
     <div id="auto-cat-modal-filters" class="flex flex-wrap gap-1.5 text-xs mb-3"></div>
     {# Manual categories only: "why do people like / dislike this?" #}
-    <div id="auto-cat-modal-tools" class="hidden mb-3 border border-indigo-100 bg-indigo-50/40 rounded p-2 max-h-[40vh] overflow-y-auto"></div>
+    {# shrink-0: a scroll container in a flex column has min-height 0, so
+       without it the long review list below squeezes this to a sliver. #}
+    <div id="auto-cat-modal-tools" class="hidden shrink-0 mb-3 border border-indigo-100 bg-indigo-50/40 rounded p-2 max-h-[40vh] overflow-y-auto"></div>
     <div id="auto-cat-modal-body" class="overflow-y-auto flex-1 space-y-2 text-sm"></div>
   </div>
 </div>
@@ -2536,10 +2549,40 @@ function renderSource(data) {
   `;
 }
 
+// How the manual-category panel is ordered: 'count' | 'positive' | 'negative'.
+let _categorySort = 'count';
+try {
+  const saved = localStorage.getItem('dash.categorySort');
+  if (['count', 'positive', 'negative'].includes(saved)) _categorySort = saved;
+} catch (_) {}
+
+function setCategorySort(mode) {
+  _categorySort = ['positive', 'negative'].includes(mode) ? mode : 'count';
+  try { localStorage.setItem('dash.categorySort', _categorySort); } catch (_) {}
+  if (_lastStats) renderCategory(_lastStats);
+}
+
+// Share of a category's reviews on one side (0..1); 0 when it has none.
+function _catShare(c, side) {
+  const s = c.sentiments || {};
+  const n = side === 'positive'
+    ? (s.very_positive || 0) + (s.positive || 0)
+    : (s.negative || 0) + (s.very_negative || 0);
+  return c.total ? n / c.total : 0;
+}
+
 function renderCategory(data) {
-  // Sort biggest leaf category first so the legend reads top-down by
-  // volume; the doughnut slice order follows.
+  // Colours are pinned to each category's rank by volume, so a category
+  // keeps its colour when the panel is re-sorted by sentiment share.
   const cats = [...(data.by_category || [])].sort((a, b) => (b.total || 0) - (a.total || 0));
+  cats.forEach((c, i) => { c._color = AUTO_CAT_COLORS[i % AUTO_CAT_COLORS.length]; });
+  if (_categorySort !== 'count') {
+    // Ties (and tiny categories with the same share) fall back to volume.
+    cats.sort((a, b) =>
+      (_catShare(b, _categorySort) - _catShare(a, _categorySort)) || ((b.total || 0) - (a.total || 0)));
+  }
+  const sortSel = document.getElementById('category-sort');
+  if (sortSel) sortSel.value = _categorySort;
   const categoryTotal = cats.reduce((sum, c) => sum + (c.total || 0), 0);
   document.getElementById('category-total').textContent =
     `{{ t('dashboard.total_label') }}: ${categoryTotal.toLocaleString()}`;
@@ -2565,7 +2608,7 @@ function renderCategory(data) {
       labels: cats.map(c => c.path || '—'),
       datasets: [{
         data: cats.map(c => c.total || 0),
-        backgroundColor: cats.map((_, i) => AUTO_CAT_COLORS[i % AUTO_CAT_COLORS.length]),
+        backgroundColor: cats.map(c => c._color),
       }],
     },
     options: {
@@ -2605,7 +2648,7 @@ function renderCategory(data) {
   if (catLegend) {
     catLegend.innerHTML = cats.map((c, i) => {
       const v = c.total || 0;
-      const color = AUTO_CAT_COLORS[i % AUTO_CAT_COLORS.length];
+      const color = c._color;
       const sents = c.sentiments || {};
       const posSum = (sents.very_positive || 0) + (sents.positive || 0);
       const negSum = (sents.negative || 0) + (sents.very_negative || 0);
@@ -2616,6 +2659,7 @@ function renderCategory(data) {
             <span class="inline-block w-3 h-3 rounded-sm shrink-0" style="background:${color}"></span>
             <span class="truncate flex-1 text-gray-700" title="${escapeHtml(c.path || '—')}">${escapeHtml(c.path || '—')}</span>
             <span class="shrink-0 text-[10px]" data-manual-cat-pin="${c.id}"></span>
+            ${_categorySort === 'count' ? '' : `<span class="shrink-0 tabular-nums font-semibold ${_categorySort === 'positive' ? 'text-green-700' : 'text-red-700'}">${(_catShare(c, _categorySort) * 100).toFixed(1)}%</span>`}
             <span class="text-gray-500 shrink-0 tabular-nums">${v.toLocaleString()} (${pct(v, categoryTotal)})</span>
           </div>
           ${sentMiniBar(sents, v)}
