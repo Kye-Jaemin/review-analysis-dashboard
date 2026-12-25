@@ -19,9 +19,9 @@
   </div>
   <div class="text-xs text-gray-500 mb-2">
     {% if lang == 'ko' %}
-      여러 조사 카드를 하나의 카테고리(예: 헬스)로 묶으면, 업체 강/약점 분석을 그 카테고리에 속한 업체로만 좁혀 볼 수 있습니다.
+      여러 조사 카드를 하나의 카테고리(예: 헬스)로 묶으면, 업체 강/약점 분석을 그 카테고리에 속한 업체로만 좁혀 볼 수 있습니다. 카테고리를 클릭하면 아래 조사 카드도 그 카테고리 것만 보입니다.
     {% else %}
-      Group multiple investigation cards into a category (e.g. Health) to scope vendor strengths/weaknesses analysis to just those vendors.
+      Group multiple investigation cards into a category (e.g. Health) to scope vendor strengths/weaknesses analysis to just those vendors. Click a category to show only its investigation cards below.
     {% endif %}
   </div>
   <div id="vendor-categories-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 stagger">
@@ -82,7 +82,10 @@
 
 <div class="bg-white rounded shadow-sm px-4 py-3 mb-4">
   <div class="flex items-baseline justify-between mb-2 gap-3 flex-wrap">
-    <div class="text-sm font-medium">{{ t('dashboard.investigations_title') }}</div>
+    <div class="text-sm font-medium flex items-center gap-2 flex-wrap">
+      {{ t('dashboard.investigations_title') }}
+      <span id="investigations-vc-filter" class="hidden"></span>
+    </div>
     <div class="flex items-center gap-3">
       <form id="inv-import-form" enctype="multipart/form-data" class="inline-flex">
         <label class="text-xs text-blue-600 hover:underline cursor-pointer">
@@ -588,9 +591,18 @@ function attachCardDrag(grid) {
     // concurrent edit reconciles cleanly. We swallow errors — the visual
     // order is already correct in the DOM, and the next refresh will
     // resync if the POST failed.
-    const ids = [...grid.querySelectorAll('.investigation-card')]
+    const visibleIds = [...grid.querySelectorAll('.investigation-card')]
       .map(c => parseInt(c.dataset.invId, 10))
       .filter(n => !isNaN(n));
+    // The grid can show a subset (a category filter, collapsed stacks).
+    // Posting only that subset would renumber it 1..n on top of the
+    // cards that aren't shown, so send every card: the shown ones in
+    // their new order, in the slots they already occupied.
+    const shown = new Set(visibleIds);
+    let next = 0;
+    const ids = (_lastInvestigations || []).map(inv =>
+      shown.has(inv.id) ? visibleIds[next++] : inv.id);
+    for (; next < visibleIds.length; next++) ids.push(visibleIds[next]);
     try {
       await fetch('/api/investigations/reorder', {
         method: 'POST',
@@ -849,6 +861,21 @@ function renderInvestigations(items) {
   const grid = document.getElementById('investigations-grid');
   const clearBtn = document.getElementById('investigations-clear-btn');
   const stackCtl = document.getElementById('investigations-stack-control');
+  const allCount = items.length;
+  const vcFilter = _activeVcFilter();
+  if (vcFilter) {
+    const members = new Set(vcFilter.investigation_ids || []);
+    items = items.filter(inv => members.has(inv.id));
+  }
+  _renderVcFilterChip(vcFilter, items.length);
+  if (vcFilter && allCount && !items.length) {
+    grid.innerHTML = `<div class="col-span-full text-sm text-gray-400 py-4 text-center">${
+      _DASH_LANG === 'ko'
+        ? '이 카테고리에 표시할 조사 카드가 없습니다. (숨긴 카드는 여기 나오지 않습니다)'
+        : 'No investigation cards to show in this category. (Hidden cards are not listed.)'}</div>`;
+    if (stackCtl) stackCtl.classList.add('hidden');
+    return;
+  }
   if (!items.length) {
     grid.innerHTML = `<div class="col-span-full text-sm text-gray-400 py-4 text-center">{{ t('dashboard.investigations_empty') }}</div>`;
     if (clearBtn) clearBtn.classList.add('hidden');
@@ -1001,7 +1028,9 @@ function renderInvestigations(items) {
   const groups = [];           // [{sig, cards:[...]}]
   const groupBySig = new Map();
   items.forEach(inv => {
-    const sig = _vendorSig(inv);
+    // A category is a hand-picked list of cards, so while one is selected
+    // every member gets its own tile instead of folding into a vendor stack.
+    const sig = vcFilter ? `inv:${inv.id}` : _vendorSig(inv);
     let g = groupBySig.get(sig);
     if (!g) {
       g = { sig, cards: [] };
@@ -1062,6 +1091,14 @@ function renderInvestigations(items) {
   }).join('');
 
   grid.innerHTML = html;
+
+  // The active card may not have been drawn (outside the selected
+  // category, or behind a collapsed stack). It is still the card the
+  // panels below are showing, so don't drop it.
+  if (activeInvestigationId == null && explicitActive != null
+      && _lastInvestigations.some(i => i.id === explicitActive)) {
+    activeInvestigationId = explicitActive;
+  }
 
   // Update the global expand/collapse-all control — only shown when
   // at least one group could be collapsed.
@@ -1159,7 +1196,11 @@ async function deleteInvestigation(id) {
   _lastInvestigations = d.investigations || [];
   if (activeInvestigationId === id) {
     if (_lastInvestigations.length > 0) {
-      await applyInvestigation(_lastInvestigations[0].id);
+      // Prefer a card the grid is showing when a category is selected.
+      const vc = _activeVcFilter();
+      const members = new Set((vc && vc.investigation_ids) || []);
+      const next = _lastInvestigations.find(i => members.has(i.id)) || _lastInvestigations[0];
+      await applyInvestigation(next.id);
     } else {
       await clearActiveInvestigation();
     }
@@ -1186,15 +1227,67 @@ function _persistVcExpanded() {
   try { sessionStorage.setItem('dashVcExpanded', JSON.stringify([...(_vcExpanded)])); } catch (_) {}
 }
 
+// Selected category: narrows the investigation-card grid to its members.
+let _vcLoaded = false;
+let _vcFilterId = (() => {
+  try {
+    const n = parseInt(sessionStorage.getItem('dashVcFilter'), 10);
+    return isNaN(n) ? null : n;
+  } catch (_) { return null; }
+})();
+function _persistVcFilter() {
+  try {
+    if (_vcFilterId == null) sessionStorage.removeItem('dashVcFilter');
+    else sessionStorage.setItem('dashVcFilter', String(_vcFilterId));
+  } catch (_) {}
+}
+// The selected category, or null. Before the categories have loaded this
+// is null without forgetting the selection; once they have, a selection
+// that no longer exists (deleted elsewhere) is dropped.
+function _activeVcFilter() {
+  if (_vcFilterId == null || !_vcLoaded) return null;
+  const vc = _lastVendorCategories.find(c => c.id === _vcFilterId);
+  if (!vc) { _vcFilterId = null; _persistVcFilter(); return null; }
+  return vc;
+}
+function setVendorCategoryFilter(vcId) {
+  _vcFilterId = (vcId == null || vcId === _vcFilterId) ? null : vcId;
+  _persistVcFilter();
+  renderVendorCategories(_lastVendorCategories);
+  renderInvestigations(_lastInvestigations);
+}
+function _renderVcFilterChip(vc, shown) {
+  const el = document.getElementById('investigations-vc-filter');
+  if (!el) return;
+  if (!vc) { el.className = 'hidden'; el.innerHTML = ''; return; }
+  const count = _DASH_LANG === 'ko' ? `${shown}개` : `${shown}`;
+  const all = _DASH_LANG === 'ko' ? '전체 보기' : 'Show all';
+  el.className = 'inline-flex items-center gap-1.5 text-[11px] font-normal bg-blue-50 text-blue-800 border border-blue-200 rounded-full pl-2 pr-1 py-0.5';
+  el.innerHTML = `<span>📁 ${escapeHtml(vc.label)} · ${count}</span>
+    <button type="button" onclick="setVendorCategoryFilter(null)"
+            class="rounded-full px-1.5 py-0.5 bg-white border border-blue-200 hover:bg-blue-100">✕ ${all}</button>`;
+}
+
+let _vcReadyResolve;
+const _vcReady = new Promise(r => { _vcReadyResolve = r; });
+
 async function loadVendorCategories() {
   try {
     const res = await fetch('/api/vendor-categories');
     const data = await res.json();
     _lastVendorCategories = data.vendor_categories || [];
+    _vcLoaded = true;
     renderVendorCategories(_lastVendorCategories);
+    // Membership may have changed (or just arrived): redraw the card grid
+    // if it is, or was about to be, narrowed to a category.
+    if (_vcFilterId != null && _lastInvestigations.length) {
+      renderInvestigations(_lastInvestigations);
+    }
   } catch (e) {
     const grid = document.getElementById('vendor-categories-grid');
     if (grid) grid.innerHTML = '<div class="text-xs text-red-600">' + escapeHtml(String(e)) + '</div>';
+  } finally {
+    _vcReadyResolve();
   }
 }
 
@@ -1236,26 +1329,37 @@ function renderVendorCategories(categories) {
           : `<div class="text-[11px] text-gray-400">${_DASH_LANG === 'ko' ? '소속된 조사 카드가 없습니다.' : 'No investigation cards yet.'}</div>`) +
         `</div>`
       : '';
+    const selected = vc.id === _vcFilterId;
+    const selectTitle = selected
+      ? (_DASH_LANG === 'ko' ? '다시 클릭하면 모든 조사 카드를 표시합니다' : 'Click again to show every investigation card')
+      : (_DASH_LANG === 'ko' ? '클릭하면 이 카테고리의 조사 카드만 표시합니다' : 'Click to show only this category\'s investigation cards');
+    const selectedBadge = selected
+      ? `<span class="text-[10px] bg-blue-600 text-white px-1.5 py-0.5 rounded shrink-0">${_DASH_LANG === 'ko' ? '선택됨' : 'Selected'}</span>`
+      : '';
     return `
-      <div class="border rounded p-3 flex flex-col gap-2 border-gray-200 bg-white">
+      <div data-vc-id="${vc.id}" onclick="setVendorCategoryFilter(${vc.id})" title="${selectTitle}"
+           class="border rounded p-3 flex flex-col gap-2 cursor-pointer ${selected ? 'border-blue-500 bg-blue-50' : 'border-gray-200 bg-white hover:border-blue-300'}">
         <div class="flex items-start justify-between gap-2">
           <div class="min-w-0 flex-1">
-            <div class="font-semibold text-sm truncate" title="${escapeHtml(vc.label)}">${escapeHtml(vc.label)}</div>
+            <div class="flex items-center gap-1.5">
+              <div class="font-semibold text-sm truncate" title="${escapeHtml(vc.label)}">${escapeHtml(vc.label)}</div>
+              ${selectedBadge}
+            </div>
             <div class="text-[11px] text-gray-500 mt-0.5">${countText}</div>
           </div>
-          <button type="button" onclick="toggleVendorCategoryExpand(${vc.id})"
+          <button type="button" onclick="event.stopPropagation(); toggleVendorCategoryExpand(${vc.id})"
                   class="text-gray-400 hover:text-gray-700 text-sm shrink-0" title="${expandTitle}">
             ${expanded ? '▴' : '▾'}
           </button>
         </div>
-        <a href="/vendors?vendor_category_id=${vc.id}"
+        <a href="/vendors?vendor_category_id=${vc.id}" onclick="event.stopPropagation()"
            class="text-xs text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded px-2 py-1 text-center font-medium">
           ${viewLabel}
         </a>
         ${memberList}
         <div class="flex justify-end items-center gap-3 mt-auto">
-          <button type="button" onclick="openVendorCategoryModal(${vc.id})" class="text-[11px] text-gray-600 hover:underline">✏️ ${editLabel}</button>
-          <button type="button" onclick="deleteVendorCategory(${vc.id})" class="text-[11px] text-red-600 hover:underline">🗑️ ${deleteLabel}</button>
+          <button type="button" onclick="event.stopPropagation(); openVendorCategoryModal(${vc.id})" class="text-[11px] text-gray-600 hover:underline">✏️ ${editLabel}</button>
+          <button type="button" onclick="event.stopPropagation(); deleteVendorCategory(${vc.id})" class="text-[11px] text-red-600 hover:underline">🗑️ ${deleteLabel}</button>
         </div>
       </div>`;
   }).join('');
@@ -2782,7 +2886,15 @@ loadVendorCategories();
     const data = await res.json();
     _lastInvestigations = data.investigations || [];
     if (_lastInvestigations.length > 0) {
-      const first = _lastInvestigations[0];
+      // With a remembered category, start on one of the cards it shows
+      // rather than on a card the grid is about to leave out.
+      let first = _lastInvestigations[0];
+      if (_vcFilterId != null) {
+        await _vcReady;
+        const vc = _activeVcFilter();
+        const members = new Set((vc && vc.investigation_ids) || []);
+        first = _lastInvestigations.find(i => members.has(i.id)) || first;
+      }
       selectedSources.clear();
       (first.source_ids || []).forEach(s => selectedSources.add(s));
       selectedRoots.clear();
