@@ -36,6 +36,7 @@ from app.models import (
     Sentiment,
     VendorReasonCard,
 )
+from app.services.vendor_categories import resolve_vendor_category_source_ids
 from app.services.vendors import (
     _NEG_BAND,
     _POS_BAND,
@@ -88,8 +89,11 @@ def _strip_fences(s: str) -> str:
     return s.strip()
 
 
-def _cache_key(vendor_key: str, category_name: str, band: str, lang: str) -> str:
-    return f"{vendor_key}|{category_name.lower()}|{band}|{lang}"
+def _cache_key(
+    vendor_key: str, category_name: str, band: str, lang: str,
+    vendor_category_id: Optional[int] = None,
+) -> str:
+    return f"{vendor_key}|{category_name.lower()}|{band}|{lang}|vc:{vendor_category_id or ''}"
 
 
 def _get_cached(key: str) -> Optional[dict]:
@@ -111,12 +115,35 @@ async def _resolve_vendor_category(
     session: AsyncSession,
     vendor_key: str,
     category_name: str,
+    vendor_category_id: Optional[int] = None,
 ) -> Optional[dict]:
     """Find the vendor row (display, source_ids) and the AutoCategory ids
     matching the given category name. Returns None if vendor unknown or
     no matching category.
+
+    vendor_category_id is the dashboard category /vendors is narrowed to.
+    The same vendor can have sources in several of those, each with its own
+    auto categories, so the row the user clicked has to be looked up in the
+    scope it was drawn in. Without a scope (or when the scope no longer
+    holds the vendor) the whole workspace is searched.
     """
-    vendors = await list_vendors(session)
+    if vendor_category_id is not None:
+        scope_source_ids, active_vc = await resolve_vendor_category_source_ids(
+            session, vendor_category_id
+        )
+        if active_vc is not None:
+            found = _find_category(
+                await list_vendors(session, source_ids=scope_source_ids),
+                vendor_key, category_name,
+            )
+            if found:
+                return found
+    return _find_category(await list_vendors(session), vendor_key, category_name)
+
+
+def _find_category(
+    vendors: list[dict], vendor_key: str, category_name: str
+) -> Optional[dict]:
     vendor = next((v for v in vendors if v.get("key") == vendor_key), None)
     if not vendor:
         return None
@@ -124,16 +151,17 @@ async def _resolve_vendor_category(
     cat_ids: list[int] = []
     cat_display = category_name
     cat_description: Optional[str] = None
-    for s in vendor.get("strengths", []) + vendor.get("weaknesses", []):
-        # Match on original_name, not the (possibly display-aliased) name —
-        # the caller always sends the real category name (see
-        # data-category in vendors.html), and the extraction LLM below
-        # should reason over the real category/description, not a
-        # user-facing alias that may reframe it for display purposes.
-        if (s.get("original_name") or s.get("name") or "").strip().lower() == target:
+    # "categories" is every ranked category of the vendor and always carries
+    # the real name/description — the caller sends the real category name
+    # (see data-category in vendors.html), and the extraction LLM should
+    # reason over that, not a user-facing alias. Searching only the two
+    # Top-5s would lose any category that ranks lower in this scope than in
+    # the one the user is looking at.
+    for s in vendor.get("categories", []):
+        if (s.get("name") or "").strip().lower() == target:
             cat_ids.extend(s.get("cat_ids") or [])
-            cat_display = s.get("original_name") or s.get("name") or cat_display
-            cat_description = s.get("original_description") or s.get("description") or cat_description
+            cat_display = s.get("name") or cat_display
+            cat_description = s.get("description") or cat_description
     # Dedup while preserving order.
     seen: set[int] = set()
     deduped_ids: list[int] = []
@@ -687,6 +715,7 @@ async def extract_reasons(
     summary_lang: str = "en",
     model: Optional[str] = None,
     force: bool = False,
+    vendor_category_id: Optional[int] = None,
 ) -> dict:
     """Live extraction (LLM call, with in-memory cache).
 
@@ -712,13 +741,15 @@ async def extract_reasons(
     if not vendor_key or not category_name:
         raise ValueError("vendor_key and category_name are required")
 
-    ckey = _cache_key(vendor_key, category_name, band, summary_lang)
+    ckey = _cache_key(vendor_key, category_name, band, summary_lang, vendor_category_id)
     if not force:
         hit = _get_cached(ckey)
         if hit:
             return {**hit, "cached": True}
 
-    resolved = await _resolve_vendor_category(session, vendor_key, category_name)
+    resolved = await _resolve_vendor_category(
+        session, vendor_key, category_name, vendor_category_id
+    )
     if not resolved:
         return {
             "vendor_key": vendor_key,
@@ -939,6 +970,7 @@ async def reanalyze_card(
     *,
     summary_lang: str = "en",
     model: Optional[str] = None,
+    vendor_category_id: Optional[int] = None,
 ) -> Optional[VendorReasonCard]:
     """Re-run LLM analysis using the card's saved (vendor_key, category,
     band) and overwrite this row's reasons + sample_size + source snapshot.
@@ -954,7 +986,12 @@ async def reanalyze_card(
         summary_lang=summary_lang,
         model=model,
         force=True,
+        vendor_category_id=vendor_category_id,
     )
+    # The category is gone (card deleted, re-analysed under new names):
+    # keep what the card holds instead of overwriting it with nothing.
+    if fresh.get("error"):
+        raise LookupError(fresh["error"])
     card.reasons = {
         "reasons": fresh.get("reasons") or [],
         "simple_responses": fresh.get("simple_responses") or {"count": 0, "examples": []},

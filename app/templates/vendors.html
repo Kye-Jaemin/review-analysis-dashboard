@@ -956,6 +956,11 @@ function _updateFooter(saved, hasResult) {
   document.getElementById('reasons-delete-btn').classList.toggle('hidden', !saved);
 }
 
+// The dashboard category this page is narrowed to ('' = all vendors). Sent
+// with every reason analysis so the server looks the clicked row up in the
+// same scope it was drawn in.
+const _VENDOR_CATEGORY_ID = '{{ active_vendor_category_id or '' }}';
+
 // Read the currently-selected reason-analysis model from the page
 // header (defaults to the server default if the selector is absent).
 function _vendorsModel() {
@@ -975,11 +980,17 @@ async function fetchFreshReasons(force) {
   const model = _vendorsModel();
   if (model) params.append('model', model);
   if (force) params.append('force', 'true');
+  if (_VENDOR_CATEGORY_ID) params.append('vendor_category_id', _VENDOR_CATEGORY_ID);
   try {
     const res = await fetch('/api/vendor-reasons?' + params.toString());
     if (!res.ok) { _showError('HTTP ' + res.status); return; }
     const data = await res.json();
-    if (data.error) { _showError(data.error); return; }
+    if (data.error) {
+      _showError(data.error === 'vendor or category not found'
+        ? '{% if lang == 'ko' %}이 업체에서 해당 카테고리를 찾지 못했습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.{% else %}This category was not found for the vendor. Reload the page and try again.{% endif %}'
+        : data.error);
+      return;
+    }
     _reasonsState.result = data;
     _renderResult(data, /*saved=*/false);
   } catch (e) {
@@ -1292,7 +1303,8 @@ async function reasonsReanalyze() {
   _updateFooter(true, false);
   try {
     const _m = _vendorsModel();
-    const _rq = '/api/vendor-reason-cards/' + _reasonsState.savedCardId + '/reanalyze?summary_lang={{ lang }}' + (_m ? '&model=' + encodeURIComponent(_m) : '');
+    const _rq = '/api/vendor-reason-cards/' + _reasonsState.savedCardId + '/reanalyze?summary_lang={{ lang }}' + (_m ? '&model=' + encodeURIComponent(_m) : '')
+      + (_VENDOR_CATEGORY_ID ? '&vendor_category_id=' + _VENDOR_CATEGORY_ID : '');
     const res = await fetch(_rq, { method: 'POST' });
     if (!res.ok) { _showError('HTTP ' + res.status); return; }
     const data = await res.json();

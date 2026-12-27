@@ -133,6 +133,14 @@ async def delete_vendor_category_alias_endpoint(
 # ----------------------------------------------------------------------------
 
 
+def _scope_id(raw: Optional[str]) -> Optional[int]:
+    """'' / junk -> None, so an unscoped page's empty parameter isn't a 422."""
+    try:
+        return int(raw) if raw not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
 @router.get("/api/vendor-reasons")
 async def vendor_reasons_endpoint(
     request: Request,
@@ -142,10 +150,13 @@ async def vendor_reasons_endpoint(
     summary_lang: str = Query("en"),
     model: Optional[str] = None,
     force: bool = Query(False),
+    vendor_category_id: Optional[str] = None,
     session: AsyncSession = Depends(get_session),
 ):
     """Live extraction. In-memory cached for 30 min by default; pass
-    force=true to bypass."""
+    force=true to bypass. vendor_category_id is the dashboard category the
+    page is narrowed to, so the clicked row is found in the scope it was
+    drawn in."""
     try:
         return await extract_reasons(
             session,
@@ -155,6 +166,7 @@ async def vendor_reasons_endpoint(
             summary_lang=summary_lang,
             model=model,
             force=force,
+            vendor_category_id=_scope_id(vendor_category_id),
         )
     except RuntimeError as e:
         raise HTTPException(503, str(e))
@@ -251,14 +263,18 @@ async def reanalyze_reason_card(
     card_id: int,
     summary_lang: str = Query("en"),
     model: Optional[str] = None,
+    vendor_category_id: Optional[str] = None,
     session: AsyncSession = Depends(get_session),
 ):
     try:
         card = await reanalyze_card(
-            session, card_id, summary_lang=summary_lang, model=model
+            session, card_id, summary_lang=summary_lang, model=model,
+            vendor_category_id=_scope_id(vendor_category_id),
         )
     except RuntimeError as e:
         raise HTTPException(503, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
     if not card:
         raise HTTPException(404, "card not found")
     reasons, simple = _unwrap_reasons(card.reasons)

@@ -482,6 +482,11 @@ async def list_vendors(
             ),
             "strengths": strengths,
             "weaknesses": weaknesses,
+            # Every ranked category, not just the two Top-5s. The Top-5s
+            # change with the page's scope (a dashboard category narrows
+            # the vendor's sources), so anything that looks a category up
+            # by name has to search here.
+            "categories": cat_buckets,
         })
 
     # Sort vendors by analyzed review count descending — the user's biggest
