@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import date
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -32,6 +33,7 @@ from app.models import (
     Review,
     Source,
 )
+from app.services import periods
 from app.services.vendor_category_aliases import get_alias_map
 
 
@@ -199,8 +201,39 @@ def _vendor_key(display_name: Optional[str], label: Optional[str]) -> str:
     return _VENDOR_ALIASES.get(stem, stem)
 
 
+def period_clause(vendor: dict):
+    """WHERE clause for a vendor shown for a period (see list_vendors'
+    `investigation_ids`), or None when it is shown in full: the vendor's
+    reviews inside any of its period cards' windows."""
+    wins = vendor.get("periods") or []
+    if not wins:
+        return None
+    return or_(*[
+        and_(
+            Review.source_id.in_(w["source_ids"]),
+            *periods.conditions(periods.bounds_for(
+                date.fromisoformat(w["date_from"]) if w["date_from"] else None,
+                date.fromisoformat(w["date_to"]) if w["date_to"] else None,
+            )),
+        )
+        for w in wins
+    ])
+
+
+def _period_label(wins: list[dict]) -> Optional[str]:
+    seen: list[str] = []
+    for w in wins:
+        text = f"{w['date_from'] or ''} ~ {w['date_to'] or ''}".strip()
+        if text not in seen:
+            seen.append(text)
+    return ", ".join(seen) or None
+
+
 async def list_vendors(
-    session: AsyncSession, *, source_ids: Optional[set[int]] = None
+    session: AsyncSession,
+    *,
+    source_ids: Optional[set[int]] = None,
+    investigation_ids: Optional[list[int]] = None,
 ) -> list[dict]:
     """Return every vendor in the workspace with a roll-up of sentiment
     plus the top strengths / weaknesses.
@@ -217,6 +250,14 @@ async def list_vendors(
     narrowed `sources` list naturally narrows the whole function's output.
     An empty set() (e.g. a vendor category with zero member investigations)
     correctly falls through to the `if not sources: return []` guard below.
+
+    investigation_ids: the member cards of the dashboard category the page
+    is narrowed to. They decide whether a vendor is shown for a period: when
+    every member card that covers the vendor's sources has a review-date
+    window, the vendor's counts, sentiment and strengths/weaknesses are
+    limited to those windows (strengths/weaknesses then come from the period
+    cards' own auto categories). One member card without a window is enough
+    to show the vendor in full, exactly as without this argument.
     """
     stmt = select(Source)
     if source_ids is not None:
@@ -271,16 +312,50 @@ async def list_vendors(
     # (vendor_key, category_name_lower, band). See _apply_alias() below.
     alias_map = await get_alias_map(session, list(vendor_groups.keys()))
 
+    all_invs = (await session.execute(select(Investigation))).scalars().all()
+    member_ids = set(investigation_ids or [])
+
     vendors: list[dict] = []
     for key, g in vendor_groups.items():
         src_ids = g["source_ids"]
         if not src_ids:
             continue
+        vendor_src_set = set(src_ids)
+
+        # ---- Full or for a period? ----
+        # Member cards of the active dashboard category that cover this
+        # vendor. All of them windowed -> the vendor is shown for those
+        # windows; `in_scope` then replaces the plain "these sources" filter
+        # in every query below.
+        touching = [
+            inv for inv in all_invs
+            if inv.id in member_ids
+            and not getattr(inv, "hidden", False)
+            and vendor_src_set & set(inv.source_ids or [])
+        ]
+        period_invs = [
+            inv for inv in touching
+            if inv.date_from is not None or inv.date_to is not None
+        ]
+        if not touching or len(period_invs) != len(touching):
+            period_invs = []
+        wins = [
+            {
+                "investigation_id": inv.id,
+                "source_ids": sorted(vendor_src_set & set(inv.source_ids or [])),
+                "date_from": inv.date_from.isoformat() if inv.date_from else None,
+                "date_to": inv.date_to.isoformat() if inv.date_to else None,
+            }
+            for inv in period_invs
+        ]
+        in_scope = period_clause({"periods": wins})
+        if in_scope is None:
+            in_scope = Review.source_id.in_(src_ids)
 
         # ---- Total reviews + per-band sentiment for this vendor ----
         total_reviews = (
             await session.execute(
-                select(func.count(Review.id)).where(Review.source_id.in_(src_ids))
+                select(func.count(Review.id)).where(in_scope)
             )
         ).scalar() or 0
         if not total_reviews:
@@ -291,7 +366,7 @@ async def list_vendors(
             await session.execute(
                 select(Analysis.sentiment, func.count(Analysis.id))
                 .join(Review, Review.id == Analysis.review_id)
-                .where(Review.source_id.in_(src_ids))
+                .where(in_scope)
                 .group_by(Analysis.sentiment)
             )
         ).all()
@@ -306,7 +381,7 @@ async def list_vendors(
 
         avg_rating = (
             await session.execute(
-                select(func.avg(Review.rating)).where(Review.source_id.in_(src_ids))
+                select(func.avg(Review.rating)).where(in_scope)
             )
         ).scalar()
         avg_sent_score = None
@@ -330,15 +405,19 @@ async def list_vendors(
         #     contained in this vendor's source pool (a "pure" vendor card).
         #
         # source_ids is a JSON column so we filter in Python.
-        all_invs = (await session.execute(select(Investigation))).scalars().all()
-        vendor_src_set = set(src_ids)
         relevant_inv_ids: set[int] = set()
-        for inv in all_invs:
+        # Shown for a period: only the period cards themselves, and only the
+        # ones that are this vendor's alone.
+        for inv in period_invs:
+            if set(inv.source_ids or []) <= vendor_src_set:
+                relevant_inv_ids.add(inv.id)
+        for inv in ([] if period_invs else all_invs):
             if getattr(inv, "hidden", False):
                 continue
             # A period card is a second view of reviews its original card
             # already covers, with its own copies of the auto categories.
-            # Counting it here would add the in-period reviews twice.
+            # Counting it here would add the in-period reviews twice. It
+            # only counts when the vendor is shown for a period (above).
             if inv.date_from is not None or inv.date_to is not None:
                 continue
             inv_srcs = set(inv.source_ids or [])
@@ -363,24 +442,59 @@ async def list_vendors(
         cat_buckets: list[dict] = []
         if cats:
             cat_ids = [c.id for c in cats]
-            link_rows = (
-                await session.execute(
-                    select(
-                        ReviewAutoCategoryLink.c.auto_category_id,
-                        Analysis.sentiment,
-                        func.count(Analysis.id),
+            if period_invs:
+                # Each period card's tags count inside that card's own
+                # window. Two period cards of one vendor carry the same
+                # category names, and their windows may overlap, so reviews
+                # are counted once per name and booked on the first category
+                # row of that name (the by-name merge below adds the rest
+                # up as zero).
+                named_rows = (
+                    await session.execute(
+                        select(
+                            AutoCategory.name,
+                            Analysis.sentiment,
+                            func.count(func.distinct(Review.id)),
+                        )
+                        .select_from(ReviewAutoCategoryLink)
+                        .join(AutoCategory, AutoCategory.id == ReviewAutoCategoryLink.c.auto_category_id)
+                        .join(Analysis, Analysis.review_id == ReviewAutoCategoryLink.c.review_id)
+                        .join(Review, Review.id == Analysis.review_id)
+                        .where(ReviewAutoCategoryLink.c.auto_category_id.in_(cat_ids))
+                        .where(or_(*[
+                            and_(
+                                AutoCategory.investigation_id == inv.id,
+                                Review.source_id.in_(inv.source_ids or []),
+                                *periods.conditions(periods.bounds_of(inv)),
+                            )
+                            for inv in period_invs
+                        ]))
+                        .group_by(AutoCategory.name, Analysis.sentiment)
                     )
-                    .select_from(ReviewAutoCategoryLink)
-                    .join(Analysis, Analysis.review_id == ReviewAutoCategoryLink.c.review_id)
-                    .join(Review, Review.id == Analysis.review_id)
-                    .where(ReviewAutoCategoryLink.c.auto_category_id.in_(cat_ids))
-                    .where(Review.source_id.in_(src_ids))
-                    .group_by(
-                        ReviewAutoCategoryLink.c.auto_category_id,
-                        Analysis.sentiment,
+                ).all()
+                first_cat: dict[str, int] = {}
+                for c in cats:
+                    first_cat.setdefault(c.name, c.id)
+                link_rows = [(first_cat[nm], sent, n) for nm, sent, n in named_rows]
+            else:
+                link_rows = (
+                    await session.execute(
+                        select(
+                            ReviewAutoCategoryLink.c.auto_category_id,
+                            Analysis.sentiment,
+                            func.count(Analysis.id),
+                        )
+                        .select_from(ReviewAutoCategoryLink)
+                        .join(Analysis, Analysis.review_id == ReviewAutoCategoryLink.c.review_id)
+                        .join(Review, Review.id == Analysis.review_id)
+                        .where(ReviewAutoCategoryLink.c.auto_category_id.in_(cat_ids))
+                        .where(Review.source_id.in_(src_ids))
+                        .group_by(
+                            ReviewAutoCategoryLink.c.auto_category_id,
+                            Analysis.sentiment,
+                        )
                     )
-                )
-            ).all()
+                ).all()
             per_cat: dict[int, dict[str, int]] = {
                 cid: {b: 0 for b in SENTIMENT_ORDER} for cid in cat_ids
             }
@@ -480,6 +594,10 @@ async def list_vendors(
             "avg_rating": (
                 round(float(avg_rating), 2) if avg_rating is not None else None
             ),
+            # Review-date windows this vendor is limited to ([] = everything),
+            # and the same as text for the page.
+            "periods": wins,
+            "period_label": _period_label(wins),
             "strengths": strengths,
             "weaknesses": weaknesses,
             # Every ranked category, not just the two Top-5s. The Top-5s

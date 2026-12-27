@@ -60,6 +60,13 @@ class VendorReasonCard(Base):
     # see vendor_reasons.py for the override step that mirrors the
     # themes.py fix.
     reasons: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    # Review-date window(s) the analysis was limited to, as shown on the
+    # page ("2026-11-23 ~ 2026-12-23"); NULL = every review. /vendors shows
+    # a vendor for a period when the dashboard category it is narrowed to
+    # holds only period cards for that vendor, and a card belongs to the
+    # view it was made in: the same category name analysed over another
+    # period is a different card.
+    period: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(

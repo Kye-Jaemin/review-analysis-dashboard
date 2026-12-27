@@ -55,7 +55,14 @@ async def vendors_page(
     scope_source_ids, active_vc = await resolve_vendor_category_source_ids(
         session, vendor_category_id
     )
-    vendors = await list_vendors(session, source_ids=scope_source_ids)
+    # The category's cards also decide whether a vendor is shown for a
+    # period: only period cards for it -> everything on its row is limited
+    # to their review-date windows.
+    vendors = await list_vendors(
+        session,
+        source_ids=scope_source_ids,
+        investigation_ids=active_vc.investigation_ids if active_vc else None,
+    )
     vendor_categories = await list_vendor_categories(session)
     # Build a (vendor_key, category_lower, band) → card_id map so the
     # template can render a 📌 marker next to strengths/weaknesses the
@@ -228,6 +235,7 @@ async def get_reason_card(
         "vendor_display": card.vendor_display,
         "category_name": card.category_name,
         "band": card.band,
+        "period": card.period,
         "label": card.label,
         "model_used": card.model_used,
         "sample_size": card.sample_size,
@@ -284,6 +292,7 @@ async def reanalyze_reason_card(
         "vendor_display": card.vendor_display,
         "category_name": card.category_name,
         "band": card.band,
+        "period": card.period,
         "label": card.label,
         "model_used": card.model_used,
         "sample_size": card.sample_size,
@@ -465,7 +474,10 @@ async def _build_export_rows(
     if include_reasons:
         cards = (
             await session.execute(
-                select(VendorReasonCard).where(VendorReasonCard.hidden.is_(False))
+                select(VendorReasonCard)
+                .where(VendorReasonCard.hidden.is_(False))
+                # The export lists every vendor over every review.
+                .where(VendorReasonCard.period.is_(None))
             )
         ).scalars().all()
         for c in cards:

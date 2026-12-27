@@ -34,6 +34,7 @@ from app.models import (
     Review,
     ReviewAutoCategoryLink,
     Sentiment,
+    VendorCategory,
     VendorReasonCard,
 )
 from app.services.vendor_categories import resolve_vendor_category_source_ids
@@ -41,6 +42,7 @@ from app.services.vendors import (
     _NEG_BAND,
     _POS_BAND,
     list_vendors,
+    period_clause,
 )
 
 
@@ -133,7 +135,11 @@ async def _resolve_vendor_category(
         )
         if active_vc is not None:
             found = _find_category(
-                await list_vendors(session, source_ids=scope_source_ids),
+                await list_vendors(
+                    session,
+                    source_ids=scope_source_ids,
+                    investigation_ids=active_vc.investigation_ids,
+                ),
                 vendor_key, category_name,
             )
             if found:
@@ -186,8 +192,12 @@ async def _fetch_review_sample(
     band: str,
     *,
     limit: int = SAMPLE_LIMIT,
+    within=None,
 ) -> list[dict]:
     """Pull up to `limit` unique reviews for (cats, sources, sentiment band).
+
+    `within` is an extra WHERE clause — the review-date windows of a vendor
+    shown for a period (vendors.period_clause).
 
     Strongest-first ordering: for positive band, most positive
     sentiment_score first; for negative band, most negative first.
@@ -201,26 +211,29 @@ async def _fetch_review_sample(
         if desc
         else Analysis.sentiment_score.asc().nullsfirst()
     )
+    stmt = (
+        select(
+            Review.id,
+            Review.text,
+            Review.rating,
+            Analysis.sentiment,
+            Analysis.summary,
+        )
+        .join(Analysis, Analysis.review_id == Review.id)
+        .join(
+            ReviewAutoCategoryLink,
+            ReviewAutoCategoryLink.c.review_id == Review.id,
+        )
+        .where(ReviewAutoCategoryLink.c.auto_category_id.in_(cat_ids))
+        .where(Review.source_id.in_(source_ids))
+        .where(Analysis.sentiment.in_(sent_values))
+    )
+    if within is not None:
+        stmt = stmt.where(within)
     rows = (
         await session.execute(
-            select(
-                Review.id,
-                Review.text,
-                Review.rating,
-                Analysis.sentiment,
-                Analysis.summary,
-            )
-            .join(Analysis, Analysis.review_id == Review.id)
-            .join(
-                ReviewAutoCategoryLink,
-                ReviewAutoCategoryLink.c.review_id == Review.id,
-            )
-            .where(ReviewAutoCategoryLink.c.auto_category_id.in_(cat_ids))
-            .where(Review.source_id.in_(source_ids))
-            .where(Analysis.sentiment.in_(sent_values))
-            .order_by(order_col, Review.id.desc())
             # Over-fetch because dedup happens in Python.
-            .limit(limit * 2)
+            stmt.order_by(order_col, Review.id.desc()).limit(limit * 2)
         )
     ).all()
 
@@ -765,6 +778,8 @@ async def extract_reasons(
         }
     vendor = resolved["vendor"]
     source_ids = vendor.get("source_ids") or []
+    # None, or the window(s) the vendor is shown for in this scope.
+    period = vendor.get("period_label")
 
     sample = await _fetch_review_sample(
         session,
@@ -772,6 +787,7 @@ async def extract_reasons(
         source_ids=source_ids,
         band=band,
         limit=SAMPLE_LIMIT,
+        within=period_clause(vendor),
     )
     if not sample:
         result = {
@@ -780,6 +796,7 @@ async def extract_reasons(
             "category_name": resolved["category_name"],
             "category_description": resolved["category_description"],
             "band": band,
+            "period": period,
             "source_ids": source_ids,
             "sample_size": 0,
             "reasons": [],
@@ -811,6 +828,7 @@ async def extract_reasons(
         "category_name": resolved["category_name"],
         "category_description": resolved["category_description"],
         "band": band,
+        "period": period,
         "source_ids": source_ids,
         "sample_size": len(sample),
         "reasons": capped_reasons,
@@ -850,6 +868,7 @@ async def list_saved_cards(
             "vendor_display": c.vendor_display,
             "category_name": c.category_name,
             "band": c.band,
+            "period": c.period,
             "label": c.label,
             "sample_size": c.sample_size,
             "reasons_count": _reason_count(c.reasons),
@@ -863,10 +882,11 @@ async def list_saved_cards(
 
 async def find_card_lookup(
     session: AsyncSession,
-) -> dict[tuple[str, str, str], int]:
-    """Return {(vendor_key, category_name_lower, band): card_id} for every
-    visible card. Used by the /vendors page to render 📌 indicators on
-    strengths/weaknesses the user has saved."""
+) -> dict[tuple[str, str, str, str], int]:
+    """Return {(vendor_key, category_name_lower, band, period): card_id} for
+    every visible card ('' = the card covers every review). Used by the
+    /vendors page to render 📌 indicators on strengths/weaknesses the user
+    has saved — a card only marks the row of the period it was made for."""
     rows = (
         await session.execute(
             select(
@@ -874,12 +894,13 @@ async def find_card_lookup(
                 VendorReasonCard.vendor_key,
                 VendorReasonCard.category_name,
                 VendorReasonCard.band,
+                VendorReasonCard.period,
             ).where(VendorReasonCard.hidden.is_(False))
         )
     ).all()
     return {
-        (vk, (cn or "").strip().lower(), b): cid
-        for cid, vk, cn, b in rows
+        (vk, (cn or "").strip().lower(), b, period or ""): cid
+        for cid, vk, cn, b, period in rows
     }
 
 
@@ -915,6 +936,7 @@ async def save_card(
         vendor_display=(result.get("vendor_display") or vendor_key)[:200],
         category_name=category_name[:200],
         band=band,
+        period=((result.get("period") or "").strip()[:100] or None),
         label=(label or category_name)[:200],
         model_used=(result.get("model") or "")[:100] or None,
         sample_size=int(result.get("sample_size") or 0),
@@ -978,6 +1000,27 @@ async def reanalyze_card(
     card = await session.get(VendorReasonCard, card_id)
     if not card:
         return None
+    # The card has to be re-run over the period it was made for. The page's
+    # own scope normally is that view; when it isn't (the card was opened
+    # from another view), look for a dashboard category that still shows
+    # this vendor for the card's period, then the whole workspace.
+    scope_ids: list[Optional[int]] = [vendor_category_id] if vendor_category_id is not None else []
+    scope_ids += [
+        vc_id for (vc_id,) in (
+            await session.execute(select(VendorCategory.id).order_by(VendorCategory.id))
+        ).all()
+        if vc_id != vendor_category_id
+    ] if card.period else []
+    scope_ids.append(None)
+    for scope_id in scope_ids:
+        resolved = await _resolve_vendor_category(
+            session, card.vendor_key, card.category_name, scope_id
+        )
+        if resolved and (resolved["vendor"].get("period_label") or None) == (card.period or None):
+            vendor_category_id = scope_id
+            break
+    else:
+        raise LookupError("vendor or category not found")
     fresh = await extract_reasons(
         session,
         vendor_key=card.vendor_key,

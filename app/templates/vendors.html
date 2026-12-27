@@ -143,6 +143,11 @@
               {% for p in v.platforms %}
                 <span class="px-1.5 py-0.5 rounded bg-gray-100">{{ t('source_type.' + p) if t('source_type.' + p) != 'source_type.' + p else p }}</span>
               {% endfor %}
+              {% if v.period_label %}
+                {# This category holds only period cards for the vendor, so every number on the row is limited to their review-date windows. #}
+                <span class="vendor-period px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium"
+                      title="{% if lang == 'ko' %}이 카테고리에는 이 업체의 기간 카드만 있어, 리뷰 수·감성·강점/약점이 모두 이 기간에 작성된 리뷰 기준입니다{% else %}This category only holds period cards for this vendor: counts, sentiment and strengths/weaknesses cover reviews written in this period{% endif %}">📅 {{ v.period_label }}</span>
+              {% endif %}
             </div>
           </div>
         </div>
@@ -241,12 +246,13 @@
                    ranking. Saved-card styling still takes precedence. #}
                 {% set dim = pct < 30 %}
                 {% set rank_icon = ['🥇','🥈','🥉','4.','5.'][loop.index0] %}
-                {% set saved_card_id = saved_lookup.get((v.key, (c.original_name or '').strip().lower(), 'positive')) %}
+                {% set saved_card_id = saved_lookup.get((v.key, (c.original_name or '').strip().lower(), 'positive', v.period_label or '')) %}
                 <li class="rounded-md p-2.5 border hover:shadow-sm transition-all cursor-pointer
                            {% if saved_card_id %}bg-emerald-50/80 border-emerald-300 border-l-4 border-l-emerald-500 hover:border-emerald-400{% elif dim %}bg-gray-200 border-gray-400 hover:border-gray-500{% else %}bg-white/70 border-green-100 hover:border-green-300{% endif %}"
                     data-reasons-trigger
                     data-vendor-key="{{ v.key }}"
                     data-vendor-display="{{ v.display }}"
+                    data-period="{{ v.period_label or '' }}"
                     data-category="{{ c.original_name }}"
                     data-display-category="{{ c.name }}"
                     data-band="positive"
@@ -328,12 +334,13 @@
                    vendor's Top 5. Dim it. #}
                 {% set dim = pct < 30 %}
                 {% set rank_icon = ['🚨','⚠','⚠','4.','5.'][loop.index0] %}
-                {% set saved_card_id = saved_lookup.get((v.key, (c.original_name or '').strip().lower(), 'negative')) %}
+                {% set saved_card_id = saved_lookup.get((v.key, (c.original_name or '').strip().lower(), 'negative', v.period_label or '')) %}
                 <li class="rounded-md p-2.5 border hover:shadow-sm transition-all cursor-pointer
                            {% if saved_card_id %}bg-emerald-50/80 border-emerald-300 border-l-4 border-l-emerald-500 hover:border-emerald-400{% elif dim %}bg-gray-200 border-gray-400 hover:border-gray-500{% else %}bg-white/70 border-red-100 hover:border-red-300{% endif %}"
                     data-reasons-trigger
                     data-vendor-key="{{ v.key }}"
                     data-vendor-display="{{ v.display }}"
+                    data-period="{{ v.period_label or '' }}"
                     data-category="{{ c.original_name }}"
                     data-display-category="{{ c.name }}"
                     data-band="negative"
@@ -897,7 +904,7 @@ function openReasonsModalFor(el) {
 
   // Header
   document.getElementById('reasons-modal-band-label').textContent =
-    _BAND_LABEL[band] + ' · ' + vd;
+    _BAND_LABEL[band] + ' · ' + vd + (el.dataset.period ? ' · 📅 ' + el.dataset.period : '');
   document.getElementById('reasons-modal-title').textContent = catDisplay;
   document.getElementById('reasons-modal-icon').textContent =
     band === 'positive' ? '💡' : '⚠️';
@@ -1011,6 +1018,7 @@ async function loadSavedReasons(cardId) {
       vendor_display: data.vendor_display,
       category_name: data.category_name,
       band: data.band,
+      period: data.period || null,
       sample_size: data.sample_size,
       reasons: data.reasons,
       model: data.model_used,
@@ -1313,6 +1321,7 @@ async function reasonsReanalyze() {
       vendor_display: data.vendor_display,
       category_name: data.category_name,
       band: data.band,
+      period: data.period || null,
       sample_size: data.sample_size,
       reasons: data.reasons,
       model: data.model_used,

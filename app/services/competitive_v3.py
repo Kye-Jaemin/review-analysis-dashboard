@@ -1157,6 +1157,9 @@ async def reason_reviews(
             .where(VendorReasonCard.vendor_key == vendor_key)
             .where(VendorReasonCard.band == band)
             .where(VendorReasonCard.hidden.is_(False))
+            # Competitive analysis covers every review; a card saved for a
+            # period (see VendorReasonCard.period) answers another question.
+            .where(VendorReasonCard.period.is_(None))
         )
     ).scalars().all()
     matched_card = None
@@ -1338,6 +1341,7 @@ async def criterion_reviews(
                 .where(VendorReasonCard.vendor_key == vk)
                 .where(VendorReasonCard.band == band)
                 .where(VendorReasonCard.hidden.is_(False))
+                .where(VendorReasonCard.period.is_(None))
             )
         ).scalars().all()
         card = None
