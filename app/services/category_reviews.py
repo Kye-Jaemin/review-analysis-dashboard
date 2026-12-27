@@ -171,11 +171,25 @@ async def extract_category_reasons(
         return None
 
     ckey = f"manual|{investigation_id}|{category_id}|{band}|{summary_lang}"
-    if not force:
-        hit = vendor_reasons._get_cached(ckey)
-        if hit:
-            return {**hit, "cached": True}
+    return await vendor_reasons.single_flight(
+        ckey,
+        force=force,
+        compute=lambda: _extract_live(
+            session, ckey, cat, investigation_id, band, summary_lang, model
+        ),
+    )
 
+
+async def _extract_live(
+    session: AsyncSession,
+    ckey: str,
+    cat: Category,
+    investigation_id: Optional[int],
+    band: str,
+    summary_lang: str,
+    model: Optional[str],
+) -> dict:
+    category_id = cat.id
     subject = "the product"
     if investigation_id is not None:
         inv = await session.get(Investigation, investigation_id)

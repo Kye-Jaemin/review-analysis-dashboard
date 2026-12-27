@@ -901,6 +901,7 @@ function openReasonsModalFor(el) {
   _reasonsState.band = band;
   _reasonsState.savedCardId = Number.isFinite(savedId) ? savedId : null;
   _reasonsState.result = null;
+  _reasonsSeq += 1;  // whatever an earlier click is still waiting for is no longer shown
 
   // Header
   document.getElementById('reasons-modal-band-label').textContent =
@@ -983,7 +984,30 @@ function _vendorsModel() {
   return el && el.value ? el.value : '';
 }
 
+// Analyses in flight, by request URL. Clicking the same row again while its
+// analysis is still running (a double click, closing and reopening the
+// modal) joins that request instead of sending — and paying for — another.
+const _reasonsInflight = {};
+let _reasonsSeq = 0;
+function _fetchReasonsOnce(url) {
+  if (!_reasonsInflight[url]) {
+    _reasonsInflight[url] = (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return { error: await _httpError(res) };
+        return { data: await res.json() };
+      } catch (e) {
+        return { error: String(e) };
+      } finally {
+        delete _reasonsInflight[url];
+      }
+    })();
+  }
+  return _reasonsInflight[url];
+}
+
 async function fetchFreshReasons(force) {
+  const seq = ++_reasonsSeq;
   _showOnly('reasons-loading');
   _updateFooter(false, false);
   const params = new URLSearchParams({
@@ -997,9 +1021,12 @@ async function fetchFreshReasons(force) {
   if (force) params.append('force', 'true');
   if (_VENDOR_CATEGORY_ID) params.append('vendor_category_id', _VENDOR_CATEGORY_ID);
   try {
-    const res = await fetch('/api/vendor-reasons?' + params.toString());
-    if (!res.ok) { _showError(await _httpError(res)); return; }
-    const data = await res.json();
+    const out = await _fetchReasonsOnce('/api/vendor-reasons?' + params.toString());
+    // Another row was opened while this one was running: its answer is not
+    // the one on screen any more.
+    if (seq !== _reasonsSeq) return;
+    if (out.error) { _showError(out.error); return; }
+    const data = out.data;
     if (data.error) {
       _showError(data.error === 'vendor or category not found'
         ? '{% if lang == 'ko' %}이 업체에서 해당 카테고리를 찾지 못했습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.{% else %}This category was not found for the vendor. Reload the page and try again.{% endif %}'
@@ -1313,8 +1340,9 @@ async function reasonsSave() {
 }
 
 async function reasonsReanalyze() {
-  if (!_reasonsState.savedCardId) return;
-  if (!confirm('{% if lang == 'ko' %}이 카드를 다시 분석합니다. LLM 호출 1회 발생.{% else %}Re-analyze this card? 1 LLM call.{% endif %}')) return;
+  if (!_reasonsState.savedCardId || _reasonsState.reanalyzing) return;
+  if (!confirm('{% if lang == 'ko' %}이 카드를 다시 분석합니다. LLM 호출이 발생합니다.{% else %}Re-analyze this card? This calls the LLM.{% endif %}')) return;
+  _reasonsState.reanalyzing = true;
   _showOnly('reasons-loading');
   _updateFooter(true, false);
   try {
@@ -1341,6 +1369,8 @@ async function reasonsReanalyze() {
     _renderResult(_reasonsState.result, /*saved=*/true);
   } catch (e) {
     _showError(String(e));
+  } finally {
+    _reasonsState.reanalyzing = false;
   }
 }
 

@@ -19,6 +19,7 @@ competitive service and the themes mindmap.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -71,40 +72,61 @@ SNIPPET_CHARS = 250
 # reason in real review text without making the modal scroll forever.
 EXAMPLES_PER_REASON = 3
 
-# Output budget for the reasons call. The answer is NOT small: besides
-# 4–6 reasons with quotes it lists the number of every review it was
-# given (review_ids), so it grows with the sample. A flat 4096 cut the
-# JSON off mid-array from roughly 250 reviews up, which surfaced as
-# "failed to parse LLM JSON" -> HTTP 503 on exactly the busy categories.
-# The budget now scales with the sample (see _output_budget). It is only
-# a ceiling — unused tokens cost nothing — and stays far below the 64K
-# output limit of the smallest allowed model.
-LLM_MAX_TOKENS = 4096
-LLM_TOKENS_PER_REVIEW = 8
-LLM_MAX_TOKENS_CEILING = 32000
+# The analysis is two kinds of LLM call (see _call_claude):
+#   1. one call that names the 4–6 reasons, with quotes — a short answer;
+#   2. calls that file every review under one of those reasons, a chunk of
+#      reviews each, answering one short line per review.
+# It used to be a single call that also wrote out the id of every review
+# per reason, as one JSON document. That answer grew with the sample, and
+# in production it also ran into the output limit for samples as small as
+# 137 reviews — far more output than the ids need, so the model was
+# presumably running on (the text itself was not logged). A cut-off JSON
+# document is worthless, and the endpoint answered 503. Step 2's answers
+# are read line by line instead: one that stops early or runs on loses a
+# few lines, not the whole result.
+LLM_MAX_TOKENS = 4096            # step 1 output ceiling
+CLASSIFY_CHUNK = 120             # reviews per step-2 call
+CLASSIFY_CONCURRENCY = 4         # step-2 calls in flight at once
+CLASSIFY_TOKENS_PER_REVIEW = 10  # step-2 output ceiling; "123 B\n" is 3–4
+# Reviews may come back unfiled (they count as simple responses), but past
+# this share of the sample — small samples get a few for free — the result
+# would misrepresent it: fail instead.
+MAX_UNFILED_SHARE = 0.2
+MAX_UNFILED_FREE = 3
 
-
-def _output_budget(sample_size: int) -> int:
-    return min(LLM_MAX_TOKENS_CEILING, LLM_MAX_TOKENS + LLM_TOKENS_PER_REVIEW * sample_size)
+_REASON_LETTERS = "ABCDEFGH"
+_NO_REASON = "X"
+# "12 B", "[12] B", "12: b", "12. B", "12 - B", "12) (B)", "12 B (pricing)"
+_LABEL_LINE = re.compile(r"^\s*\[?(\d+)\]?\s*[:.)\-–—]*\s*\(?([A-Za-z])(?![A-Za-z])")
 
 
 async def _complete(*, model: str, max_tokens: int, system: str, user_msg: str) -> tuple[str, Optional[str]]:
     """One Claude call -> (text, stop_reason).
 
-    Streamed, with the SDK assembling the final message: an answer that
-    lists hundreds of review numbers takes a while to generate, and a
-    streamed request does not sit idle long enough to be dropped."""
-    from anthropic import AsyncAnthropic
+    Streamed, with the SDK assembling the final message, so a slow answer
+    is not dropped as an idle connection. API failures come back as
+    RuntimeError, which the routes turn into a 503 with the message."""
+    import anthropic
 
-    client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
-    async with client.messages.stream(
-        model=model,
-        max_tokens=max_tokens,
-        temperature=0.0,
-        system=system,
-        messages=[{"role": "user", "content": user_msg}],
-    ) as stream:
-        resp = await stream.get_final_message()
+    client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+    try:
+        async with client.messages.stream(
+            model=model,
+            max_tokens=max_tokens,
+            temperature=0.0,
+            system=system,
+            messages=[{"role": "user", "content": user_msg}],
+        ) as stream:
+            resp = await stream.get_final_message()
+    except anthropic.RateLimitError as e:
+        logger.warning("reasons call rate limited: model=%s %s", model, e)
+        raise RuntimeError("the AI service is rate limiting requests; try again in a minute")
+    except anthropic.APIStatusError as e:
+        logger.warning("reasons call failed: model=%s status=%s %s", model, e.status_code, e)
+        raise RuntimeError(f"the AI service returned an error ({e.status_code}); try again")
+    except anthropic.APIConnectionError as e:
+        logger.warning("reasons call could not reach the AI service: model=%s %s", model, e)
+        raise RuntimeError("could not reach the AI service; try again")
     text = "".join(getattr(b, "text", "") for b in resp.content)
     return text, resp.stop_reason
 
@@ -144,6 +166,46 @@ def _get_cached(key: str) -> Optional[dict]:
 
 def _set_cached(key: str, data: dict) -> None:
     _cache[key] = (time.time(), data)
+
+
+# One analysis per key at a time. A second identical request that arrives
+# while the first is still running (a double click, two tabs) waits for it
+# and gets its outcome — result or error — instead of paying for the same
+# LLM calls again. In-process, like the cache: the app runs one worker.
+_running: dict[str, list] = {}               # key -> [lock, requests holding or waiting]
+_failures: dict[str, tuple[float, str]] = {}  # key -> (when, message)
+
+
+async def single_flight(key: str, *, force: bool, compute) -> dict:
+    """`compute()` (which stores its result with _set_cached) run at most
+    once at a time per key. `force` skips results cached before this
+    request, but still shares one that was produced while it waited."""
+    if not force:
+        hit = _get_cached(key)
+        if hit:
+            return {**hit, "cached": True}
+    asked_at = time.time()
+    entry = _running.setdefault(key, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            done = _cache.get(key)
+            if done and done[0] >= asked_at:
+                return {**done[1], "cached": True}
+            failed = _failures.get(key)
+            if failed and failed[0] >= asked_at:
+                raise RuntimeError(failed[1])
+            try:
+                result = await compute()
+            except RuntimeError as e:
+                _failures[key] = (time.time(), str(e))
+                raise
+            _failures.pop(key, None)
+            return result
+    finally:
+        entry[1] -= 1
+        if not entry[1]:
+            _running.pop(key, None)
 
 
 async def _resolve_vendor_category(
@@ -304,10 +366,11 @@ async def _call_claude(
     model: str,
 ) -> dict:
     """Ask Claude for 4–6 causal reasons + a separate simple-response
-    bucket. Returns
-      {"reasons": [{reason, count, examples}, ...],
-       "simple_responses": {count: int, examples: [str, ...]}}
-    (no count override yet — caller handles that)."""
+    bucket, then which of them each review belongs to. Returns
+      {"reasons": [{reason, count, examples, review_ids}, ...],
+       "simple_responses": {count, examples, review_ids}}
+    with reasons ordered biggest first. Reviews the model left unfiled are
+    in neither list (the caller counts them as simple responses)."""
     if not settings.ANTHROPIC_API_KEY:
         raise RuntimeError("ANTHROPIC_API_KEY is not set")
 
@@ -367,13 +430,18 @@ async def _call_claude(
             f"  positive aside back into the underlying problem.\n\n"
         )
 
-    system = (
-        f"You analyze user reviews to surface the REASONS behind a specific "
-        f"sentiment about a specific product category.\n\n"
+    context = (
         f"Vendor: {vendor_display}\n"
         f"Category: {category_name}\n"
         f"{description_line}"
         f"All reviews below share {polarity} sentiment about this category.\n\n"
+    )
+    # Step 1 — WHAT the reasons are. The answer names no review numbers, so
+    # it stays short however many reviews go in.
+    system = (
+        f"You analyze user reviews to surface the REASONS behind a specific "
+        f"sentiment about a specific product category.\n\n"
+        f"{context}"
         f"{phrasing_rule}"
         f"CRITICAL — CAUSE vs OUTCOME:\n"
         f"  A review that only STATES the outcome (\"I lost weight!\", "
@@ -382,134 +450,189 @@ async def _call_claude(
         f"  outcome, or what specifically went wrong.\n"
         f"  Examples (study both lines):\n"
         f"{outcome_examples}\n\n"
-        f"  Outcome-only reviews go into the SEPARATE `simple_responses`\n"
-        f"  bucket, NOT into the main reasons list. The user explicitly\n"
-        f"  wants to see causal mechanisms, with outcome-only counts\n"
+        f"  Outcome-only reviews belong to the SEPARATE `simple_responses`\n"
+        f"  bucket, NOT to the main reasons list. The user explicitly\n"
+        f"  wants to see causal mechanisms, with outcome-only reviews\n"
         f"  surfaced separately as a meta signal.\n\n"
         f"For the main reasons:\n"
         f"  Identify 4–6 distinct CAUSAL REASONS the users gave for their\n"
         f"  {sub_polarity} feedback. For each reason:\n"
         f"  - reason: short label in {lang_label} (3–8 words, NOUN PHRASE,\n"
         f"            describe the CAUSAL MECHANISM, not the outcome)\n"
-        f"  - count: number of reviews whose PRIMARY reason is this.\n"
-        f"           IMPORTANT: each review contributes to AT MOST ONE\n"
-        f"           reason (its strongest), and outcome-only reviews\n"
-        f"           contribute to simple_responses INSTEAD.\n"
         f"  - examples: 2–3 SHORT (<60 chars) representative quotes,\n"
         f"              preserve the original review language.\n"
-        f"  - review_ids: ARRAY of the [N] integer IDs (the brackets in\n"
-        f"                the input) for the N reviews whose PRIMARY\n"
-        f"                reason is this. The length MUST equal `count`.\n"
-        f"                Every ID must come from the input — never invent.\n"
-        f"                Write the array on ONE line, comma-separated.\n"
-        f"  Order reasons by count DESC. Skip vague catch-all reasons\n"
-        f"  (\"users liked it\", \"it works\") — reasons must be SUBSTANTIVE\n"
-        f"  and DISTINCT.\n\n"
+        f"  Order reasons from the most to the least common. Skip vague\n"
+        f"  catch-all reasons (\"users liked it\", \"it works\") — reasons\n"
+        f"  must be SUBSTANTIVE and DISTINCT: every review will later be\n"
+        f"  filed under exactly one of them.\n\n"
         f"For simple_responses:\n"
-        f"  - count: how many reviews in the input only stated the outcome\n"
-        f"           or gave generic {sub_polarity} feedback without\n"
-        f"           explaining why\n"
-        f"  - examples: 3–5 SHORT (<60 chars) representative quotes\n"
-        f"  - review_ids: same idea — IDs of every outcome-only review.\n\n"
-        f"Sum of (reasons[*].count + simple_responses.count) MUST be ≤\n"
-        f"total reviews in input. Every review is counted AT MOST ONCE\n"
-        f"across reasons AND simple_responses — never duplicate an ID.\n\n"
+        f"  - examples: 3–5 SHORT (<60 chars) representative quotes from\n"
+        f"              reviews that only stated the outcome or gave generic\n"
+        f"              {sub_polarity} feedback without explaining why.\n\n"
+        f"Do NOT list review numbers or counts.\n\n"
         f"Output JSON only, no prose, no markdown fences:\n"
         f"{{\n"
         f'  "reasons": [\n'
-        f'    {{"reason": "...", "count": N, "examples": ["..."],\n'
-        f'      "review_ids": [<int>, <int>, ...]}}\n'
+        f'    {{"reason": "...", "examples": ["..."]}}\n'
         f"  ],\n"
-        f'  "simple_responses": {{"count": N, "examples": ["..."],\n'
-        f'                        "review_ids": [<int>, ...]}}\n'
+        f'  "simple_responses": {{"examples": ["..."]}}\n'
         f"}}"
     )
-    # The model sees the reviews numbered 1..N, not their database ids: it
-    # has to write every number back, and "[17]" costs a fraction of the
-    # output tokens "[70428]" does. `by_number` turns them back into ids.
-    by_number = {n: r["id"] for n, r in enumerate(sample, start=1)}
-    user_msg = "Reviews:\n" + "\n".join(
-        f"[{n}] (★{r['rating'] or '-'}) {r['snippet']}"
-        for n, r in enumerate(sample, start=1)
-    )
+    # Reviews are shown numbered 1..N rather than by database id: short
+    # numbers are cheaper to write back in step 2.
+    numbered = list(enumerate(sample, start=1))
 
-    def _ids(raw) -> list[int]:
-        return [by_number[n] for n in _parse_review_ids(raw) if n in by_number]
+    def _review_lines(rows) -> str:
+        return "Reviews:\n" + "\n".join(
+            f"[{n}] (★{r['rating'] or '-'}) {r['snippet']}" for n, r in rows
+        )
 
     raw_text, stop_reason = await _complete(
         model=model,
-        max_tokens=_output_budget(len(sample)),
+        max_tokens=LLM_MAX_TOKENS,
         system=system,
-        user_msg=user_msg,
+        user_msg=_review_lines(numbered),
     )
+    text = _strip_fences(raw_text)
     if stop_reason == "max_tokens":
         # Cut off mid-answer: whatever JSON is there is incomplete, and
         # parsing it would only report a confusing syntax error.
         logger.warning(
-            "reasons call hit the output limit: model=%s reviews=%d max_tokens=%d",
-            model, len(sample), _output_budget(len(sample)),
+            "reasons step 1 hit the output limit: model=%s reviews=%d head=%r tail=%r",
+            model, len(sample), text[:200], text[-300:],
         )
         raise RuntimeError(
             f"the AI answer was cut off at the output limit ({len(sample)} reviews); try again"
         )
-    text = _strip_fences(raw_text)
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as e:
         logger.warning(
-            "reasons call returned unparseable JSON: model=%s reviews=%d stop=%s error=%s",
-            model, len(sample), stop_reason, e,
+            "reasons step 1 returned unparseable JSON: model=%s reviews=%d stop=%s error=%s head=%r",
+            model, len(sample), stop_reason, e, text[:200],
         )
         raise RuntimeError(f"failed to parse LLM JSON: {e}; raw={text[:200]!r}")
-    # Reasons
-    raw = parsed.get("reasons") or []
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"failed to parse LLM JSON: not an object; raw={text[:200]!r}")
+
+    def _quotes(raw, limit: int) -> list[str]:
+        out: list[str] = []
+        for e in (raw if isinstance(raw, list) else [])[:limit]:
+            ex = str(e).strip() if e is not None else ""
+            if ex:
+                out.append(ex[:120])
+        return out
+
     reasons_out: list[dict] = []
-    if isinstance(raw, list):
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            reason = str(item.get("reason") or "").strip()
-            if not reason:
-                continue
-            try:
-                count = int(item.get("count")) if item.get("count") is not None else 0
-            except (TypeError, ValueError):
-                count = 0
-            examples_raw = item.get("examples") or []
-            examples: list[str] = []
-            if isinstance(examples_raw, list):
-                for e in examples_raw[:EXAMPLES_PER_REASON]:
-                    if e is None:
-                        continue
-                    ex = str(e).strip()
-                    if ex:
-                        examples.append(ex[:120])
-            review_ids = _ids(item.get("review_ids"))
-            reasons_out.append({
-                "reason": reason[:120],
-                "count": max(0, count),
-                "examples": examples,
-                "review_ids": review_ids,
-            })
+    raw = parsed.get("reasons") or []
+    for item in (raw if isinstance(raw, list) else [])[:len(_REASON_LETTERS)]:
+        if not isinstance(item, dict):
+            continue
+        reason = str(item.get("reason") or "").strip()
+        if not reason:
+            continue
+        reasons_out.append({
+            "reason": reason[:120],
+            "count": 0,
+            "examples": _quotes(item.get("examples"), EXAMPLES_PER_REASON),
+            "review_ids": [],
+        })
+    sr_raw = parsed.get("simple_responses")
+    simple_out = {
+        "count": 0,
+        "examples": _quotes(sr_raw.get("examples") if isinstance(sr_raw, dict) else None, 5),
+        "review_ids": [],
+    }
+    if not reasons_out:
+        # Nothing causal found: reasons_from_sample files every review
+        # under simple responses.
+        return {"reasons": [], "simple_responses": simple_out}
 
-    # Simple responses bucket
-    sr_raw = parsed.get("simple_responses") or {}
-    simple_out = {"count": 0, "examples": [], "review_ids": []}
-    if isinstance(sr_raw, dict):
-        try:
-            simple_out["count"] = max(0, int(sr_raw.get("count") or 0))
-        except (TypeError, ValueError):
-            simple_out["count"] = 0
-        ex_raw = sr_raw.get("examples") or []
-        if isinstance(ex_raw, list):
-            for e in ex_raw[:5]:
-                if e is None:
-                    continue
-                ex = str(e).strip()
-                if ex:
-                    simple_out["examples"].append(ex[:120])
-        simple_out["review_ids"] = _ids(sr_raw.get("review_ids"))
+    # Step 2 — WHICH reason each review belongs to, a chunk at a time. One
+    # short line per review, so an answer that stops early (or runs on
+    # past the last review) costs a few lines instead of the whole result.
+    letters = _REASON_LETTERS[:len(reasons_out)]
+    reason_lines = "\n".join(
+        f"{letter}. {r['reason']}"
+        + (f"   (e.g. {' / '.join(r['examples'])})" if r["examples"] else "")
+        for letter, r in zip(letters, reasons_out)
+    )
+    none_rule = (
+        f"{_NO_REASON}. None of the above — the review only states an outcome or "
+        f"gives generic {sub_polarity} feedback without explaining why"
+        + (", or only describes something missing or broken" if band == "positive" else "")
+        + "."
+    )
+    classify_system = (
+        f"You file user reviews under reasons that were already identified.\n\n"
+        f"{context}"
+        f"Reasons:\n{reason_lines}\n{none_rule}\n\n"
+        f"For EVERY review choose the ONE letter of its PRIMARY reason — the\n"
+        f"mechanism it mainly describes. Use {_NO_REASON} when no listed reason\n"
+        f"clearly applies; do not force a fit.\n\n"
+        f"Output exactly one line per review, in the order given: the review\n"
+        f"number, a space, the letter. Like this:\n"
+        f"12 B\n13 {_NO_REASON}\n14 A\n"
+        f"No other text."
+    )
+    labels: dict[int, str] = {}
+    gate = asyncio.Semaphore(CLASSIFY_CONCURRENCY)
 
+    async def _classify(rows) -> None:
+        wanted = {n for n, _ in rows}
+        async with gate:
+            answer, stop = await _complete(
+                model=model,
+                max_tokens=64 + CLASSIFY_TOKENS_PER_REVIEW * len(rows),
+                system=classify_system,
+                user_msg=_review_lines(rows),
+            )
+        for line in answer.splitlines():
+            m = _LABEL_LINE.match(line)
+            if not m:
+                continue
+            n, letter = int(m.group(1)), m.group(2).upper()
+            if n in wanted and n not in labels and (letter in letters or letter == _NO_REASON):
+                labels[n] = letter
+        if stop == "max_tokens":
+            logger.warning(
+                "reasons step 2 hit the output limit: model=%s chunk=%d labelled=%d tail=%r",
+                model, len(rows), len(wanted & labels.keys()), answer[-200:],
+            )
+
+    def _chunks(rows):
+        return [rows[i:i + CLASSIFY_CHUNK] for i in range(0, len(rows), CLASSIFY_CHUNK)]
+
+    await asyncio.gather(*(_classify(c) for c in _chunks(numbered)))
+    missed = [(n, r) for n, r in numbered if n not in labels]
+    if missed:
+        # One more go for the reviews that came back without a letter.
+        await asyncio.gather(*(_classify(c) for c in _chunks(missed)))
+        missed = [(n, r) for n, r in numbered if n not in labels]
+    if not labels or len(missed) > max(MAX_UNFILED_FREE, len(sample) * MAX_UNFILED_SHARE):
+        logger.warning(
+            "reasons step 2 left reviews unfiled: model=%s reviews=%d unfiled=%d",
+            model, len(sample), len(missed),
+        )
+        raise RuntimeError(
+            f"the AI did not sort {len(missed)} of {len(sample)} reviews; try again"
+        )
+
+    by_letter = dict(zip(letters, reasons_out))
+    for n, r in numbered:
+        letter = labels.get(n)
+        if letter in by_letter:
+            by_letter[letter]["review_ids"].append(r["id"])
+        elif letter == _NO_REASON:
+            simple_out["review_ids"].append(r["id"])
+        # no letter at all: reasons_from_sample sweeps it into simple responses
+    for r in reasons_out:
+        r["count"] = len(r["review_ids"])
+    simple_out["count"] = len(simple_out["review_ids"])
+    # A reason nobody was filed under is not a reason; biggest first.
+    reasons_out = sorted(
+        (r for r in reasons_out if r["count"]), key=lambda r: -r["count"]
+    )
     return {"reasons": reasons_out, "simple_responses": simple_out}
 
 
@@ -592,19 +715,6 @@ def _strip_negation_reasons_from_positive(
         simple["count"] = len(sim_ids)
         simple["examples"] = sim_examples
     return kept, simple
-
-
-def _parse_review_ids(raw) -> list[int]:
-    """Best-effort int conversion of an LLM-supplied review_ids list."""
-    if not isinstance(raw, list):
-        return []
-    out: list[int] = []
-    for x in raw:
-        try:
-            out.append(int(x))
-        except (TypeError, ValueError):
-            continue
-    return out
 
 
 def _sanitize_review_ids(
@@ -808,11 +918,26 @@ async def extract_reasons(
         raise ValueError("vendor_key and category_name are required")
 
     ckey = _cache_key(vendor_key, category_name, band, summary_lang, vendor_category_id)
-    if not force:
-        hit = _get_cached(ckey)
-        if hit:
-            return {**hit, "cached": True}
+    return await single_flight(
+        ckey,
+        force=force,
+        compute=lambda: _extract_live(
+            session, ckey, vendor_key, category_name, band, summary_lang, model,
+            vendor_category_id,
+        ),
+    )
 
+
+async def _extract_live(
+    session: AsyncSession,
+    ckey: str,
+    vendor_key: str,
+    category_name: str,
+    band: str,
+    summary_lang: str,
+    model: Optional[str],
+    vendor_category_id: Optional[int],
+) -> dict:
     resolved = await _resolve_vendor_category(
         session, vendor_key, category_name, vendor_category_id
     )

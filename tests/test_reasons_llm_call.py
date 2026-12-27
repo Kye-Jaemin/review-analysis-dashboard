@@ -1,17 +1,32 @@
-"""The reasons LLM call must cope with large samples.
+"""The reasons analysis must cope with large samples.
 
-The answer lists the number of every review it was given, so its length
-grows with the sample. With a flat 4096-token output limit the JSON was cut
-off from roughly 250 reviews up and the endpoint answered 503.
+It used to be one LLM call whose JSON answer also listed the id of every
+review. That answer grew with the sample, and now and then the model kept
+writing numbers until the output limit; either way the JSON came back cut
+off and the endpoint answered 503.
+
+Now: one call names the reasons (short answer), then every review is filed
+under a reason in chunks, one line per review, read leniently.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
 import pytest
 
 from app.services import vendor_reasons
+
+MODEL = "claude-haiku-4-5-20251001"
+REASONS = json.dumps({
+    "reasons": [
+        {"reason": "too expensive", "examples": ["costs a lot"]},
+        {"reason": "renewal trap", "examples": ["charged again"]},
+        {"reason": "nobody mentions this", "examples": []},
+    ],
+    "simple_responses": {"examples": ["bad"]},
+})
 
 
 def _sample(n, first_id=70001):
@@ -23,87 +38,236 @@ def _sample(n, first_id=70001):
 
 async def _call(sample):
     return await vendor_reasons._call_claude(
-        sample, "Vendor", "Pricing", None, "negative", "en", "claude-haiku-4-5-20251001"
+        sample, "Vendor", "Pricing", None, "negative", "en", MODEL
     )
+
+
+def _by_thirds(n):
+    """Reviews 1,4,7.. -> A, 2,5,8.. -> B, 3,6,9.. -> X."""
+    return "ABX"[(n - 1) % 3]
 
 
 @pytest.fixture
 def llm(monkeypatch):
-    """Replace the network call; records what was sent, answers `reply`."""
+    """Stands in for the network call. Step 1 answers `reasons`; step 2
+    answers `classify(numbers)` -> (text, stop_reason). Records every call."""
     monkeypatch.setattr(vendor_reasons.settings, "ANTHROPIC_API_KEY", "test-key")
-    state = {"reply": lambda numbers: ("{}", "end_turn")}
+    state = {
+        "calls": [],
+        "reasons": (REASONS, "end_turn"),
+        "classify": lambda nums: ("\n".join(f"{n} {_by_thirds(n)}" for n in nums), "end_turn"),
+    }
 
     async def fake(*, model, max_tokens, system, user_msg):
-        state.update(max_tokens=max_tokens, user_msg=user_msg, system=system)
         numbers = [int(n) for n in re.findall(r"^\[(\d+)\]", user_msg, flags=re.M)]
-        return state["reply"](numbers)
+        step = 2 if system.startswith("You file user reviews") else 1
+        state["calls"].append({"step": step, "numbers": numbers, "max_tokens": max_tokens,
+                               "system": system, "user_msg": user_msg})
+        await asyncio.sleep(0)
+        return state["reasons"] if step == 1 else state["classify"](numbers)
 
     monkeypatch.setattr(vendor_reasons, "_complete", fake)
     return state
 
 
+def _step2(llm):
+    return [c for c in llm["calls"] if c["step"] == 2]
+
+
 @pytest.mark.asyncio
-async def test_reviews_are_numbered_from_one_and_mapped_back_to_ids(llm):
+async def test_600_reviews_are_filed_in_chunks_and_mapped_back_to_ids(llm):
     sample = _sample(600)
-
-    def reply(numbers):
-        return json.dumps({
-            "reasons": [
-                {"reason": "too expensive", "count": 400, "examples": ["e"], "review_ids": numbers[:400]},
-                # A number that was never in the input must not become an id.
-                {"reason": "renewal trap", "count": 151, "examples": ["e"], "review_ids": numbers[400:550] + [9999]},
-            ],
-            "simple_responses": {"count": 50, "examples": ["bad"], "review_ids": numbers[550:]},
-        }), "end_turn"
-
-    llm["reply"] = reply
     out = await _call(sample)
 
-    # The model only ever saw 1..600 — short numbers, cheap to write back.
-    assert llm["user_msg"].splitlines()[1].startswith("[1] ")
-    assert "[600] " in llm["user_msg"] and "70001" not in llm["user_msg"]
-
     ids = [r["id"] for r in sample]
-    assert out["reasons"][0]["review_ids"] == ids[:400]
-    assert out["reasons"][1]["review_ids"] == ids[400:550]
-    assert out["simple_responses"]["review_ids"] == ids[550:]
+    by_reason = {r["reason"]: r for r in out["reasons"]}
+    assert by_reason["too expensive"]["review_ids"] == ids[0::3]
+    assert by_reason["renewal trap"]["review_ids"] == ids[1::3]
+    assert out["simple_responses"]["review_ids"] == ids[2::3]
+    assert [r["count"] for r in out["reasons"]] == [200, 200]
+    # A reason no review was filed under is dropped.
+    assert "nobody mentions this" not in by_reason
+
+    # Step 1 saw every review, numbered from 1 — never the database ids.
+    first = llm["calls"][0]
+    assert first["step"] == 1 and first["numbers"] == list(range(1, 601))
+    assert "70001" not in first["user_msg"]
+    # Step 2: five chunks of 120, each with a small, bounded answer.
+    chunks = _step2(llm)
+    assert sorted(len(c["numbers"]) for c in chunks) == [120] * 5
+    assert sorted(n for c in chunks for n in c["numbers"]) == list(range(1, 601))
+    assert all(c["max_tokens"] <= 64 + 10 * 120 for c in chunks)
+    assert "A. too expensive" in chunks[0]["system"] and "X. None of the above" in chunks[0]["system"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("n, at_least", [(25, 4096), (600, 8000), (2000, 20000)])
-async def test_output_budget_grows_with_the_sample(llm, n, at_least):
-    await _call(_sample(n))
-    assert at_least <= llm["max_tokens"] <= vendor_reasons.LLM_MAX_TOKENS_CEILING
-    # Stays inside what the smallest allowed model can produce.
-    assert llm["max_tokens"] <= 64000
+async def test_no_answer_size_depends_on_the_whole_sample(llm):
+    """The old failure: the output limit had to cover the whole sample."""
+    await _call(_sample(2000))
+    assert max(c["max_tokens"] for c in llm["calls"]) <= vendor_reasons.LLM_MAX_TOKENS
+    assert len(_step2(llm)) == 17
 
 
 @pytest.mark.asyncio
-async def test_a_cut_off_answer_is_reported_as_such(llm):
-    llm["reply"] = lambda numbers: ('{"reasons": [{"reason": "x", "review_ids": [1, 2, 3', "max_tokens")
+async def test_an_answer_that_runs_on_past_the_last_review_is_harmless(llm):
+    """What broke production: the model keeps counting until the limit."""
+    def runaway(nums):
+        lines = [f"{n} {_by_thirds(n)}" for n in nums]
+        lines += [f"{n} A" for n in range(nums[-1] + 1, nums[-1] + 400)]
+        return "\n".join(lines) + "\n99", "max_tokens"
+
+    llm["classify"] = runaway
+    sample = _sample(137)
+    out = await _call(sample)
+    assert sum(r["count"] for r in out["reasons"]) + out["simple_responses"]["count"] == 137
+    assert out["reasons"][0]["review_ids"] == [r["id"] for r in sample][0::3]
+
+
+@pytest.mark.asyncio
+async def test_reviews_missing_from_a_cut_off_answer_are_asked_for_again(llm):
+    def half_then_all(nums):
+        first_round = len(_step2(llm)) == 1
+        kept = nums[: len(nums) // 2] if first_round else nums
+        return "\n".join(f"{n} {_by_thirds(n)}" for n in kept), "max_tokens" if first_round else "end_turn"
+
+    llm["classify"] = half_then_all
+    out = await _call(_sample(100))
+    rounds = _step2(llm)
+    assert [len(c["numbers"]) for c in rounds] == [100, 50]
+    assert rounds[1]["numbers"] == list(range(51, 101))
+    assert sum(r["count"] for r in out["reasons"]) + out["simple_responses"]["count"] == 100
+
+
+@pytest.mark.asyncio
+async def test_line_formats_the_model_might_use_are_all_read(llm):
+    llm["classify"] = lambda nums: (
+        "Here you go:\n[1] A\n2: b\n3. X\n4 - B\n5) (A)\n6 A because it is pricey\n7 Q\n", "end_turn"
+    )
+    sample = _sample(7)
+    out = await _call(sample)
+    ids = [r["id"] for r in sample]
+    by_reason = {r["reason"]: r["review_ids"] for r in out["reasons"]}
+    assert by_reason == {"too expensive": [ids[0], ids[4], ids[5]], "renewal trap": [ids[1], ids[3]]}
+    assert out["simple_responses"]["review_ids"] == [ids[2]]
+    # 7 (no such letter) is asked for again and, still unanswered, left unfiled.
+    assert _step2(llm)[-1]["numbers"] == [7]
+
+
+@pytest.mark.asyncio
+async def test_too_many_unfiled_reviews_is_an_error_not_a_wrong_result(llm):
+    llm["classify"] = lambda nums: ("I cannot do that.", "end_turn")
+    with pytest.raises(RuntimeError, match="did not sort 50 of 50 reviews"):
+        await _call(_sample(50))
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_step_one_is_reported_as_such(llm):
+    llm["reasons"] = ('{"reasons": [{"reason": "x", "examples": ["a', "max_tokens")
     with pytest.raises(RuntimeError, match="cut off at the output limit"):
         await _call(_sample(300))
+    assert not _step2(llm)
+
+
+@pytest.mark.asyncio
+async def test_no_causal_reason_means_no_filing_calls(llm):
+    llm["reasons"] = (json.dumps({"reasons": [], "simple_responses": {"examples": ["meh"]}}), "end_turn")
+    out = await _call(_sample(30))
+    assert out == {"reasons": [], "simple_responses": {"count": 0, "examples": ["meh"], "review_ids": []}}
+    assert not _step2(llm)
 
 
 @pytest.mark.asyncio
 async def test_large_sample_end_to_end_keeps_every_review(llm):
-    """Through reasons_from_sample: counts add up to the sample and every id
-    is a real one, for a sample far past the old cut-off."""
+    """Through reasons_from_sample: every review is counted exactly once,
+    including the ones the model never filed."""
+    llm["classify"] = lambda nums: (
+        "\n".join(f"{n} {_by_thirds(n)}" for n in nums if n % 10), "end_turn"
+    )
     sample = _sample(600)
-
-    def reply(numbers):
-        return json.dumps({
-            "reasons": [{"reason": "too expensive", "count": 300, "examples": ["e"], "review_ids": numbers[:300]}],
-            "simple_responses": {"count": 100, "examples": ["bad"], "review_ids": numbers[300:400]},
-        }), "end_turn"
-
-    llm["reply"] = reply
     out = await vendor_reasons.reasons_from_sample(
         sample, subject="Vendor", category_name="Pricing", category_description=None,
         band="negative", summary_lang="en", model=None,
     )
-    assert out["reasons"][0]["count"] == 300
-    # The 200 reviews the model left out are swept into the simple bucket.
-    assert out["simple_responses"]["count"] == 300
-    seen = set(out["reasons"][0]["review_ids"]) | set(out["simple_responses"]["review_ids"])
-    assert seen == {r["id"] for r in sample}
+    counted = [i for r in out["reasons"] for i in r["review_ids"]] + out["simple_responses"]["review_ids"]
+    assert sorted(counted) == [r["id"] for r in sample]
+    assert sum(r["count"] for r in out["reasons"]) + out["simple_responses"]["count"] == 600
+    # The 60 never-filed reviews count as simple responses.
+    assert out["simple_responses"]["count"] == 180 + 60
+
+
+# ---------------------------------------------------------------------------
+# One analysis per key at a time
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def clean_state():
+    vendor_reasons._cache.clear()
+    vendor_reasons._failures.clear()
+    yield
+    vendor_reasons._cache.clear()
+    vendor_reasons._failures.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force", [False, True])
+async def test_identical_requests_at_the_same_time_run_once(clean_state, force):
+    runs = 0
+
+    async def compute():
+        nonlocal runs
+        runs += 1
+        await asyncio.sleep(0.05)
+        result = {"reasons": ["r"], "cached": False}
+        vendor_reasons._set_cached("k", result)
+        return result
+
+    results = await asyncio.gather(*(
+        vendor_reasons.single_flight("k", force=force, compute=compute) for _ in range(5)
+    ))
+    assert runs == 1
+    assert [r["reasons"] for r in results] == [["r"]] * 5
+    assert sorted(r["cached"] for r in results) == [False, True, True, True, True]
+    assert not vendor_reasons._running
+
+    # Later: a plain request is served from the cache, a forced one runs again.
+    await vendor_reasons.single_flight("k", force=force, compute=compute)
+    assert runs == (2 if force else 1)
+
+
+@pytest.mark.asyncio
+async def test_requests_waiting_on_a_failed_analysis_get_its_error(clean_state):
+    runs = 0
+
+    async def compute():
+        nonlocal runs
+        runs += 1
+        await asyncio.sleep(0.05)
+        raise RuntimeError("the AI service returned an error (529); try again")
+
+    results = await asyncio.gather(
+        *(vendor_reasons.single_flight("k", force=False, compute=compute) for _ in range(3)),
+        return_exceptions=True,
+    )
+    assert runs == 1
+    assert [str(r) for r in results] == ["the AI service returned an error (529); try again"] * 3
+    assert not vendor_reasons._running
+
+    # A later attempt is a fresh one.
+    with pytest.raises(RuntimeError):
+        await vendor_reasons.single_flight("k", force=False, compute=compute)
+    assert runs == 2
+
+
+@pytest.mark.asyncio
+async def test_different_keys_do_not_wait_for_each_other(clean_state):
+    order = []
+
+    async def compute(name, delay):
+        await asyncio.sleep(delay)
+        order.append(name)
+        return {"name": name}
+
+    await asyncio.gather(
+        vendor_reasons.single_flight("slow", force=False, compute=lambda: compute("slow", 0.05)),
+        vendor_reasons.single_flight("fast", force=False, compute=lambda: compute("fast", 0)),
+    )
+    assert order == ["fast", "slow"]

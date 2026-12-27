@@ -2604,10 +2604,16 @@ function _manualReasonsHtml(d) {
   return head + rows + simpleRow;
 }
 
+// Analyses in flight. Clicking again while one is running does not send it
+// a second time; the running one fills the panel when it finishes.
+const _manualReasonsBusy = {};
 async function runManualReasons(band, force) {
   const model = (document.getElementById('manual-reason-model') || {}).value || null;
   const catId = _autoCatModalCatId;
   renderManualReasonsPanel('loading');
+  const busyKey = [catId, band, activeInvestigationId || '', force ? 1 : 0].join('|');
+  if (_manualReasonsBusy[busyKey]) return;
+  _manualReasonsBusy[busyKey] = true;
   try {
     const res = await fetch(`/api/categories/${catId}/reasons`, {
       method: 'POST',
@@ -2629,6 +2635,8 @@ async function runManualReasons(band, force) {
   } catch (e) {
     if (catId !== _autoCatModalCatId) return;
     renderManualReasonsPanel({ error: e.message || String(e) });
+  } finally {
+    delete _manualReasonsBusy[busyKey];
   }
 }
 
