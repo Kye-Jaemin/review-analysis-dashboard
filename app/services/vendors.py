@@ -320,6 +320,7 @@ async def list_vendors(
         #
         #  1. Skip hidden cards — the user has explicitly removed them from
         #     the analysis surface and they shouldn't leak back in here.
+        #     Skip period cards too (see below).
         #  2. Skip multi-vendor cards (e.g. a card combining 8 fitness apps)
         #     because their auto-categories like "운동·심박존 커스터마이징
         #     부재" are extracted from the COMBINED corpus and reflect
@@ -334,6 +335,11 @@ async def list_vendors(
         relevant_inv_ids: set[int] = set()
         for inv in all_invs:
             if getattr(inv, "hidden", False):
+                continue
+            # A period card is a second view of reviews its original card
+            # already covers, with its own copies of the auto categories.
+            # Counting it here would add the in-period reviews twice.
+            if inv.date_from is not None or inv.date_to is not None:
                 continue
             inv_srcs = set(inv.source_ids or [])
             if not inv_srcs:

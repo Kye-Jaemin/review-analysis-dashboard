@@ -36,13 +36,13 @@ async def export_reviews(
         session, _parse_int(vendor_category_id)
     )
     if active_vc is not None:
-        inv_src, inv_cat = cat_src_ids, None
+        inv_src, inv_cat, _inv = cat_src_ids, None, None
     else:
         inv_src, inv_cat, _inv = await _resolve_investigation(session, _parse_int(investigation_id))
     stmt = _build_filter_query(
         source_id=_parse_int(source_id), category_id=_parse_int(category_id), sentiment=sentiment,
         from_date=from_date, to_date=to_date, q=q,
-        inv_source_ids=inv_src, inv_category_ids=inv_cat,
+        inv_source_ids=inv_src, inv_category_ids=inv_cat, inv=_inv,
     ).options(
         selectinload(Review.source),
         selectinload(Review.analysis).selectinload(Analysis.category),

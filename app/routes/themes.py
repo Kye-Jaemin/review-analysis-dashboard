@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.models import Investigation, ThemeSnapshot
 from app.routes.reviews import _parse_int
+from app.services import periods
 from app.services.themes import extract_themes
 
 router = APIRouter()
@@ -22,6 +23,7 @@ async def themes_endpoint(
     summary_lang: str = Query("en"),
     force: bool = Query(False),
     prefer_auto_labels: bool = Query(False),
+    investigation_id: Optional[str] = Query(None),
     session: AsyncSession = Depends(get_session),
 ):
     s_ids = [v for v in (_parse_int(s) for s in source_ids) if v is not None]
@@ -37,6 +39,8 @@ async def themes_endpoint(
             force=force,
             auto_category_ids=a_ids or None,
             prefer_auto_labels=prefer_auto_labels,
+            # The active card's review-date window, when it has one.
+            period=await periods.bounds_of_id(session, _parse_int(investigation_id)),
         )
     except Exception as e:
         raise HTTPException(500, f"theme extraction failed: {e}")

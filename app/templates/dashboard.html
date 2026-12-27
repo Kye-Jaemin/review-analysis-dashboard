@@ -29,6 +29,62 @@
   </div>
 </div>
 
+<!-- Save a card again for one review-date period -->
+<div id="period-modal" class="modal-in hidden fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
+     onclick="if (event.target === this) closePeriodModal()">
+  <div class="bg-white rounded shadow-lg p-4 w-[30rem] max-w-[92vw] max-h-[85vh] flex flex-col overflow-y-auto">
+    <div class="flex items-center justify-between mb-1">
+      <div class="font-medium">
+        {% if lang == 'ko' %}📅 기간을 정해 새 카드로 저장{% else %}📅 Save as a new card for a period{% endif %}
+      </div>
+      <button onclick="closePeriodModal()" class="text-gray-500 hover:text-gray-700 text-xl leading-none">×</button>
+    </div>
+    <div id="period-modal-source" class="text-xs text-gray-600 mb-1 truncate"></div>
+    <div id="period-modal-span" class="text-[11px] text-gray-500 mb-3"></div>
+
+    <label class="text-xs text-gray-600 mb-1 block">
+      {% if lang == 'ko' %}리뷰 작성일 기간{% else %}Review date range{% endif %}
+    </label>
+    <div class="flex items-center gap-2 mb-1">
+      <input id="period-modal-from" type="date" oninput="onPeriodModalDates()"
+             class="border border-gray-300 rounded px-2 py-1.5 text-sm flex-1 min-w-0">
+      <span class="text-gray-400">~</span>
+      <input id="period-modal-to" type="date" oninput="onPeriodModalDates()"
+             class="border border-gray-300 rounded px-2 py-1.5 text-sm flex-1 min-w-0">
+    </div>
+    <div id="period-modal-count" class="text-xs text-gray-700 mb-3 min-h-[1rem]"></div>
+
+    <label class="text-xs text-gray-600 mb-1 block">
+      {% if lang == 'ko' %}새 카드 이름{% else %}New card name{% endif %}
+    </label>
+    <input id="period-modal-label" type="text" maxlength="200" oninput="_periodModal.labelEdited = true"
+           class="border border-gray-300 rounded px-2 py-1.5 text-sm w-full mb-3">
+
+    <div class="text-[11px] text-gray-500 bg-gray-50 border border-gray-200 rounded p-2 mb-3 leading-relaxed">
+      {% if lang == 'ko' %}
+        새로 수집하거나 분석하지 않습니다. 이미 수집된 리뷰 중 이 기간에 작성된 것만 보는 카드가 따로 만들어지고, 카테고리 분류 결과도 이 기간 것만 복사됩니다. 원래 카드는 그대로 남습니다.<br>
+        마인드맵과 좋아하는/싫어하는 이유 카드는 복사되지 않으니, 새 카드에서 다시 생성하세요.
+      {% else %}
+        Nothing is collected or analysed again. A separate card is created that only counts already-collected reviews written in this period, with their category classification copied over. The original card is kept.<br>
+        Mind maps and like/dislike cards are not copied; generate them again on the new card.
+      {% endif %}
+    </div>
+
+    <div id="period-modal-error" class="hidden text-xs text-red-600 mb-2"></div>
+
+    <div class="flex justify-end gap-2">
+      <button type="button" onclick="closePeriodModal()"
+              class="px-3 py-1.5 text-xs bg-gray-200 hover:bg-gray-300 rounded">
+        {% if lang == 'ko' %}취소{% else %}Cancel{% endif %}
+      </button>
+      <button type="button" id="period-modal-save" onclick="savePeriodCard()"
+              class="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded font-medium disabled:opacity-50">
+        {% if lang == 'ko' %}새 카드로 저장{% else %}Save as new card{% endif %}
+      </button>
+    </div>
+  </div>
+</div>
+
 <!-- Vendor category create/edit modal -->
 <div id="vc-modal" class="modal-in hidden fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
      onclick="if (event.target === this) closeVendorCategoryModal()">
@@ -707,7 +763,146 @@ function updateActiveFilterStrip() {
     <span class="mx-1 text-gray-300">|</span>
     <span class="text-gray-500">{{ t('dashboard.active_filter_categories') }}:</span>
     ${catChips || '<span class="text-gray-400">—</span>'}
+    ${_periodText(inv) ? `<span class="mx-1 text-gray-300">|</span>
+    <span class="text-gray-500">${_DASH_LANG === 'ko' ? '기간' : 'Period'}:</span>
+    <span class="bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded">📅 ${escapeHtml(_periodText(inv))}</span>` : ''}
   `;
+}
+
+// "2026-10-01 ~ 2026-12-10" for a card saved with a review-date window
+// (either side may be open); '' for an ordinary card.
+function _periodText(inv) {
+  if (!inv || (!inv.date_from && !inv.date_to)) return '';
+  return `${inv.date_from || '…'} ~ ${inv.date_to || '…'}`;
+}
+
+// ---- "Save as a new card for a period" modal ----
+const _periodModal = { invId: null, baseLabel: '', labelEdited: false, seq: 0 };
+
+async function openPeriodModal(invId) {
+  const inv = _lastInvestigations.find(i => i.id === invId);
+  if (!inv) return;
+  Object.assign(_periodModal, { invId, baseLabel: inv.label, labelEdited: false });
+  const ko = _DASH_LANG === 'ko';
+  document.getElementById('period-modal-source').textContent = (ko ? '원본 카드: ' : 'From card: ') + inv.label;
+  document.getElementById('period-modal-span').textContent = ko ? '수집된 리뷰 기간 확인 중…' : 'Checking collected dates…';
+  document.getElementById('period-modal-from').value = '';
+  document.getElementById('period-modal-to').value = '';
+  document.getElementById('period-modal-label').value = '';
+  document.getElementById('period-modal-count').textContent = '';
+  document.getElementById('period-modal-error').classList.add('hidden');
+  document.getElementById('period-modal-save').disabled = true;
+  document.getElementById('period-modal').classList.remove('hidden');
+  try {
+    const d = await (await fetch(`/api/investigations/${invId}/period-preview`)).json();
+    if (_periodModal.invId !== invId) return;
+    const spanEl = document.getElementById('period-modal-span');
+    if (!d.first_date) {
+      spanEl.textContent = ko ? '이 카드에는 작성일이 있는 리뷰가 없습니다.' : 'This card has no dated reviews.';
+      return;
+    }
+    const undated = d.undated
+      ? (ko ? ` · 작성일 없는 리뷰 ${d.undated.toLocaleString()}건은 어느 기간에도 들어가지 않음`
+            : ` · ${d.undated.toLocaleString()} undated reviews fall in no period`)
+      : '';
+    spanEl.textContent = (ko
+      ? `수집된 리뷰: ${d.first_date} ~ ${d.last_date} · ${d.total.toLocaleString()}건`
+      : `Collected reviews: ${d.first_date} ~ ${d.last_date} · ${d.total.toLocaleString()}`) + undated;
+    const from = document.getElementById('period-modal-from');
+    const to = document.getElementById('period-modal-to');
+    from.min = to.min = d.first_date;
+    from.max = to.max = d.last_date;
+    from.value = d.first_date;
+    to.value = d.last_date;
+    onPeriodModalDates();
+  } catch (e) {
+    document.getElementById('period-modal-span').textContent = String(e);
+  }
+}
+
+function closePeriodModal() {
+  document.getElementById('period-modal').classList.add('hidden');
+  _periodModal.invId = null;
+}
+
+// Dates changed: suggest a name (until the user types their own) and
+// show how many reviews the period holds.
+async function onPeriodModalDates() {
+  const ko = _DASH_LANG === 'ko';
+  const from = document.getElementById('period-modal-from').value;
+  const to = document.getElementById('period-modal-to').value;
+  const countEl = document.getElementById('period-modal-count');
+  const saveBtn = document.getElementById('period-modal-save');
+  if (!_periodModal.labelEdited) {
+    document.getElementById('period-modal-label').value =
+      (from || to) ? `${_periodModal.baseLabel} (${from || '…'}~${to || '…'})` : '';
+  }
+  if (!from && !to) { countEl.textContent = ''; saveBtn.disabled = true; return; }
+  if (from && to && from > to) {
+    countEl.innerHTML = `<span class="text-red-600">${ko ? '시작일이 종료일보다 늦습니다.' : 'The start date is after the end date.'}</span>`;
+    saveBtn.disabled = true;
+    return;
+  }
+  const seq = ++_periodModal.seq;
+  const qs = new URLSearchParams();
+  if (from) qs.set('date_from', from);
+  if (to) qs.set('date_to', to);
+  try {
+    const d = await (await fetch(`/api/investigations/${_periodModal.invId}/period-preview?${qs}`)).json();
+    if (seq !== _periodModal.seq) return;   // a newer date change won
+    const n = d.count || 0;
+    countEl.innerHTML = n
+      ? (ko ? `이 기간 리뷰 <b>${n.toLocaleString()}</b>건` : `<b>${n.toLocaleString()}</b> reviews in this period`)
+      : `<span class="text-amber-700">${ko ? '이 기간에 작성된 리뷰가 없습니다.' : 'No reviews were written in this period.'}</span>`;
+    saveBtn.disabled = !n;
+  } catch (e) {
+    if (seq === _periodModal.seq) countEl.textContent = String(e);
+  }
+}
+
+async function savePeriodCard() {
+  const errEl = document.getElementById('period-modal-error');
+  const saveBtn = document.getElementById('period-modal-save');
+  const label = document.getElementById('period-modal-label').value.trim();
+  errEl.classList.add('hidden');
+  if (!label) {
+    errEl.textContent = _DASH_LANG === 'ko' ? '새 카드 이름을 입력하세요.' : 'Enter a name for the new card.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  saveBtn.disabled = true;
+  try {
+    const res = await fetch(`/api/investigations/${_periodModal.invId}/period-copy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label,
+        date_from: document.getElementById('period-modal-from').value || null,
+        date_to: document.getElementById('period-modal-to').value || null,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error((data && data.detail) || 'save failed');
+    closePeriodModal();
+    // The copy joined its original's categories; refresh both lists, then
+    // open the new card. It shares a vendor with its original, so fan
+    // that stack out or it would sit hidden behind the front card.
+    await loadVendorCategories();
+    const url = _includeHidden ? '/api/investigations?include_hidden=1' : '/api/investigations';
+    _lastInvestigations = (await (await fetch(url)).json()).investigations || [];
+    const created = _lastInvestigations.find(i => i.id === data.id);
+    if (created) {
+      _stacksExpanded.add(_vendorSig(created));
+      _persistStacks();
+      await applyInvestigation(created.id);
+    } else {
+      renderInvestigations(_lastInvestigations);
+    }
+  } catch (e) {
+    errEl.textContent = String(e.message || e);
+    errEl.classList.remove('hidden');
+    saveBtn.disabled = false;
+  }
 }
 
 function arraysEq(a, b) {
@@ -989,6 +1184,7 @@ function renderInvestigations(items) {
               <div class="font-semibold text-sm truncate" title="${escapeHtml(inv.label)}">${escapeHtml(inv.label)}</div>
             </div>
             <div class="text-[10px] text-gray-500 mt-0.5" title="${escapeHtml(dateTitle)}">${createdDate}${inv.hidden ? ' · <span class="text-amber-700">숨김</span>' : ''}</div>
+            ${_periodText(inv) ? `<div class="mt-1"><span class="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded" title="${_DASH_LANG === 'ko' ? '이 기간에 작성된 리뷰만 집계하는 카드' : 'This card only counts reviews written in this period'}">📅 ${escapeHtml(_periodText(inv))}</span></div>` : ''}
           </div>
           <div class="text-right shrink-0">
             <div class="text-base font-semibold text-gray-800 leading-none tabular-nums">${totalReviews}</div>
@@ -1011,6 +1207,10 @@ function renderInvestigations(items) {
           <a href="/api/investigations/${inv.id}/export"
              onclick="event.stopPropagation()"
              class="text-[11px] text-gray-600 hover:underline">${escapeHtml('{{ t("dashboard.investigations_export") }}')}</a>
+          <button type="button"
+                  onclick="event.stopPropagation(); openPeriodModal(${inv.id})"
+                  class="text-[11px] text-gray-600 hover:underline"
+                  title="${_DASH_LANG === 'ko' ? '리뷰 작성일 기간을 정해 다른 이름의 새 카드로 저장 (재수집·재분석 없음)' : 'Save as a new card limited to a review-date period (no re-collection or re-analysis)'}">${_DASH_LANG === 'ko' ? '기간 저장' : 'Save period'}</button>
           <button type="button"
                   onclick="event.stopPropagation(); setInvestigationHidden(${inv.id}, ${inv.hidden ? 'false' : 'true'})"
                   class="text-[11px] text-gray-600 hover:underline"
@@ -3422,6 +3622,8 @@ async function generateThemes(force) {
   if (force) params.append('force', 'true');
   selectedSources.forEach(id => params.append('source_ids', id));
   selectedRoots.forEach(id => params.append('root_ids', id));
+  // The active card, so a period card's mind map only reads its window.
+  if (activeInvestigationId) params.append('investigation_id', activeInvestigationId);
   if (_isAutoMode) {
     _selectedAutoCats.forEach(id => params.append('auto_category_ids', id));
     // Tell the server to label the mind map sample by auto-category name

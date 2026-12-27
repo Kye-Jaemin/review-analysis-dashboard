@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
@@ -24,7 +24,9 @@ from app.models import (
     Source,
     SourceType,
     ThemeSnapshot,
+    VendorCategory,
 )
+from app.services import periods
 from app.services.stats import _descendants_of
 
 router = APIRouter()
@@ -50,6 +52,7 @@ SNAPSHOT_COLS = [
 ]
 INVESTIGATION_COLS = [
     "id", "label", "description", "source_ids", "root_ids",
+    "date_from", "date_to",
     "display_order", "hidden", "created_at", "updated_at",
 ]
 AUTO_CATEGORY_COLS = [
@@ -59,7 +62,7 @@ AUTO_CATEGORY_COLS = [
 
 
 def _serialize(v):
-    if isinstance(v, datetime):
+    if isinstance(v, (datetime, date)):
         return v.isoformat()
     if hasattr(v, "value"):
         return v.value
@@ -68,6 +71,20 @@ def _serialize(v):
 
 def _dump(obj, cols):
     return {c: _serialize(getattr(obj, c)) for c in cols}
+
+
+def _parse_date(s) -> Optional[date]:
+    """'YYYY-MM-DD' (or a longer ISO timestamp) -> date; None if unusable."""
+    if not s:
+        return None
+    if isinstance(s, datetime):
+        return s.date()
+    if isinstance(s, date):
+        return s
+    try:
+        return date.fromisoformat(str(s)[:10])
+    except Exception:
+        return None
 
 
 def _parse_dt(s):
@@ -149,12 +166,35 @@ async def list_investigations(
             inv.root_ids = live_root_ids
             dirty = True
 
+        # A card with a review-date window shows the reviews inside it,
+        # not the sources' full totals. Few cards have one, so a per-card
+        # count query is fine here.
+        bounds = periods.bounds_of(inv)
+        period_counts: Optional[dict[int, int]] = None
+        if periods.has_period(bounds) and live_src_ids:
+            period_counts = {
+                sid: int(c)
+                for sid, c in (
+                    await session.execute(
+                        periods.apply(
+                            select(Review.source_id, func.count(Review.id))
+                            .where(Review.source_id.in_(live_src_ids))
+                            .group_by(Review.source_id),
+                            bounds,
+                        )
+                    )
+                ).all()
+            }
+
         src_items = []
         total_reviews = 0
         for sid in live_src_ids:
             s = sources.get(sid)
             if s:
-                cnt = src_review_count.get(s.id, 0)
+                if period_counts is not None:
+                    cnt = period_counts.get(s.id, 0)
+                else:
+                    cnt = src_review_count.get(s.id, 0)
                 total_reviews += cnt
                 src_items.append(
                     {
@@ -181,6 +221,8 @@ async def list_investigations(
                 "sources": src_items,
                 "roots": cat_items,
                 "review_count": total_reviews,
+                "date_from": inv.date_from.isoformat() if inv.date_from else None,
+                "date_to": inv.date_to.isoformat() if inv.date_to else None,
                 "display_order": inv.display_order or 0,
                 "hidden": bool(inv.hidden),
                 "created_at": inv.created_at.isoformat() if inv.created_at else None,
@@ -314,6 +356,208 @@ async def update_investigation(
         inv.root_ids = payload.root_ids
     await session.commit()
     return {"id": inv.id}
+
+
+# ---------- Save a card again for one review-date period ----------
+
+
+def _period_or_400(date_from: Optional[str], date_to: Optional[str]) -> tuple[Optional[date], Optional[date]]:
+    d_from, d_to = _parse_date(date_from), _parse_date(date_to)
+    if (date_from and d_from is None) or (date_to and d_to is None):
+        raise HTTPException(400, "dates must be YYYY-MM-DD")
+    if d_from is None and d_to is None:
+        raise HTTPException(400, "date_from or date_to is required")
+    if d_from and d_to and d_from > d_to:
+        raise HTTPException(400, "date_from must not be after date_to")
+    return d_from, d_to
+
+
+@router.get("/api/investigations/{inv_id}/period-preview")
+async def period_preview(
+    inv_id: int,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+):
+    """How many of this card's reviews fall in a window, plus the span of
+    dates the card has at all — so the user can pick a period that
+    actually contains reviews before saving it as a card."""
+    inv = await session.get(Investigation, inv_id)
+    if not inv:
+        raise HTTPException(404)
+    src_ids = inv.source_ids or []
+    # The card's own window (if it is already a period card) still applies.
+    own = periods.bounds_of(inv)
+
+    def _base(stmt):
+        return periods.apply(stmt.where(Review.source_id.in_(src_ids)), own)
+
+    first = last = None
+    total = undated = 0
+    if src_ids:
+        first, last, total = (
+            await session.execute(
+                _base(select(func.min(Review.posted_at), func.max(Review.posted_at), func.count(Review.id)))
+            )
+        ).one()
+        undated = (
+            await session.execute(
+                select(func.count(Review.id))
+                .where(Review.source_id.in_(src_ids))
+                .where(Review.posted_at.is_(None))
+            )
+        ).scalar() or 0
+
+    count = None
+    if date_from or date_to:
+        d_from, d_to = _period_or_400(date_from, date_to)
+        count = 0
+        if src_ids:
+            count = (
+                await session.execute(
+                    periods.apply(_base(select(func.count(Review.id))), periods.bounds_for(d_from, d_to))
+                )
+            ).scalar() or 0
+    return {
+        "id": inv.id,
+        "label": inv.label,
+        "total": int(total or 0),
+        "first_date": first.date().isoformat() if first else None,
+        "last_date": last.date().isoformat() if last else None,
+        # Reviews with no date can't be placed in any period.
+        "undated": int(undated),
+        "count": int(count) if count is not None else None,
+    }
+
+
+class PeriodCopyIn(BaseModel):
+    label: str
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+
+
+@router.post("/api/investigations/{inv_id}/period-copy")
+async def save_period_copy(
+    inv_id: int,
+    payload: PeriodCopyIn,
+    session: AsyncSession = Depends(get_session),
+):
+    """Save this card again, under a new name, for one review-date window.
+
+    Nothing is re-collected or re-analysed. The new card points at the
+    same sources and manual roots, and the per-card classification of
+    every review inside the window is copied over (manual category tags,
+    and the auto categories with their tags), so the new card's panels
+    are filled in immediately. LLM summaries (mind maps, like/dislike
+    cards) are not copied — they describe the whole card, not the period.
+    """
+    src = await session.get(Investigation, inv_id)
+    if not src:
+        raise HTTPException(404)
+    label = (payload.label or "").strip()
+    if not label:
+        raise HTTPException(400, "label is required")
+    d_from, d_to = _period_or_400(payload.date_from, payload.date_to)
+    bounds = periods.bounds_for(d_from, d_to)
+    # Copying from a card that already has a window: stay inside it too.
+    src_bounds = periods.bounds_of(src)
+
+    max_order = (
+        await session.execute(select(func.max(Investigation.display_order)))
+    ).scalar() or 0
+    new = Investigation(
+        label=label[:200],
+        description=src.description,
+        source_ids=list(src.source_ids or []),
+        root_ids=list(src.root_ids or []),
+        date_from=d_from,
+        date_to=d_to,
+        display_order=int(max_order) + 1,
+    )
+    session.add(new)
+    await session.flush()
+
+    def _in_window(stmt):
+        return periods.apply(periods.apply(stmt, bounds), src_bounds)
+
+    # Manual category tags: one INSERT ... SELECT, no rows through Python.
+    m = ReviewManualCategoryLink
+    await session.execute(
+        insert(m).from_select(
+            ["review_id", "investigation_id", "category_id", "sentiment", "sentiment_score", "user_tier"],
+            _in_window(
+                select(
+                    m.c.review_id, literal(new.id), m.c.category_id,
+                    m.c.sentiment, m.c.sentiment_score, m.c.user_tier,
+                )
+                .join(Review, Review.id == m.c.review_id)
+                .where(m.c.investigation_id == src.id)
+            ),
+        )
+    )
+
+    # Auto categories belong to one card, so the new card gets its own
+    # copies and the in-window tags are re-pointed at them.
+    a = ReviewAutoCategoryLink
+    old_cats = (
+        await session.execute(
+            select(AutoCategory)
+            .where(AutoCategory.investigation_id == src.id)
+            .order_by(AutoCategory.display_order, AutoCategory.id)
+        )
+    ).scalars().all()
+    for oc in old_cats:
+        nc = AutoCategory(
+            investigation_id=new.id,
+            name=oc.name,
+            description=oc.description,
+            review_count=0,
+            display_order=oc.display_order,
+            language=oc.language,
+            translations=dict(oc.translations or {}),
+        )
+        session.add(nc)
+        await session.flush()
+        await session.execute(
+            insert(a).from_select(
+                ["review_id", "auto_category_id", "sentiment", "sentiment_score", "user_tier"],
+                _in_window(
+                    select(a.c.review_id, literal(nc.id), a.c.sentiment, a.c.sentiment_score, a.c.user_tier)
+                    .join(Review, Review.id == a.c.review_id)
+                    .where(a.c.auto_category_id == oc.id)
+                ),
+            )
+        )
+        nc.review_count = (
+            await session.execute(
+                select(func.count()).select_from(a).where(a.c.auto_category_id == nc.id)
+            )
+        ).scalar() or 0
+
+    # Keep the copy next to its original: same dashboard categories. They
+    # scope /vendors by sources, which the copy shares, so nothing there
+    # changes.
+    for vc in (await session.execute(select(VendorCategory))).scalars().all():
+        ids = list(vc.investigation_ids or [])
+        if src.id in ids and new.id not in ids:
+            vc.investigation_ids = ids + [new.id]
+
+    review_count = 0
+    if new.source_ids:
+        review_count = (
+            await session.execute(
+                _in_window(select(func.count(Review.id)).where(Review.source_id.in_(new.source_ids)))
+            )
+        ).scalar() or 0
+
+    await session.commit()
+    return {
+        "id": new.id,
+        "label": new.label,
+        "date_from": d_from.isoformat() if d_from else None,
+        "date_to": d_to.isoformat() if d_to else None,
+        "review_count": int(review_count),
+    }
 
 
 @router.delete("/api/investigations/{inv_id}")
@@ -752,6 +996,8 @@ async def import_investigation(
         description=inv_data.get("description"),
         source_ids=[src_id_map[s] for s in (inv_data.get("source_ids") or []) if s in src_id_map],
         root_ids=[cat_id_map[c] for c in (inv_data.get("root_ids") or []) if c in cat_id_map],
+        date_from=_parse_date(inv_data.get("date_from")),
+        date_to=_parse_date(inv_data.get("date_to")),
         display_order=int(max_order) + 1,
         # Imported cards default to visible regardless of the source
         # workspace's hidden flag — the importing user explicitly chose

@@ -28,7 +28,7 @@ from app.models import (
     ReviewManualCategoryLink,
     Sentiment,
 )
-from app.services import vendor_reasons
+from app.services import periods, vendor_reasons
 
 POS_BAND = ("positive", "very_positive")
 NEG_BAND = ("negative", "very_negative")
@@ -73,9 +73,11 @@ async def list_category_reviews(
         return None
 
     wanted = _sentiments(sentiments)
+    period = await periods.bounds_of_id(session, investigation_id)
 
     def _filtered(stmt):
         stmt = _scoped(stmt.join(Analysis, Analysis.review_id == Review.id), category_id, investigation_id)
+        stmt = periods.apply(stmt, period)
         stmt = stmt.where(Analysis.sentiment.is_not(None))
         if wanted:
             stmt = stmt.where(Analysis.sentiment.in_(wanted))
@@ -130,6 +132,7 @@ async def _fetch_sample(
         category_id,
         investigation_id,
     ).where(Analysis.sentiment.in_(_sentiments(list(POS_BAND if positive else NEG_BAND))))
+    stmt = periods.apply(stmt, await periods.bounds_of_id(session, investigation_id))
     rows = (
         await session.execute(
             stmt.order_by(order_col, Review.id.desc()).limit(vendor_reasons.SAMPLE_LIMIT)

@@ -14,6 +14,7 @@ from app.models import (
     Review,
     Sentiment,
 )
+from app.services import periods
 from app.services.translator import translate_auto_categories, translate_text
 
 router = APIRouter()
@@ -58,6 +59,9 @@ async def list_auto_categories(
     if lang:
         translated_by_id = await translate_auto_categories(session, cats, lang)
 
+    # A card saved with a review-date window only counts reviews inside it.
+    period_conds = periods.conditions(periods.bounds_of(inv))
+
     # Sentiment × user_tier distribution per auto category, via the
     # junction so the same review can count for multiple cards.
     cat_ids = [c.id for c in cats]
@@ -71,7 +75,9 @@ async def list_auto_categories(
             )
             .select_from(ReviewAutoCategoryLink)
             .join(Analysis, Analysis.review_id == ReviewAutoCategoryLink.c.review_id)
+            .join(Review, Review.id == ReviewAutoCategoryLink.c.review_id)
             .where(ReviewAutoCategoryLink.c.auto_category_id.in_(cat_ids))
+            .where(*period_conds)
             .group_by(
                 ReviewAutoCategoryLink.c.auto_category_id,
                 Analysis.sentiment,
@@ -160,6 +166,7 @@ async def list_auto_categories(
                 select(Analysis.sentiment, Analysis.user_tier, func.count(Analysis.id))
                 .join(Review, Review.id == Analysis.review_id)
                 .where(Review.source_id.in_(src_ids))
+                .where(*period_conds)
                 .where(~Analysis.review_id.in_(select(tagged_subq.c.review_id)))
                 .group_by(Analysis.sentiment, Analysis.user_tier)
             )
@@ -181,7 +188,9 @@ async def list_auto_categories(
     if src_ids:
         total_in_scope = (
             await session.execute(
-                select(func.count(Review.id)).where(Review.source_id.in_(src_ids))
+                select(func.count(Review.id))
+                .where(Review.source_id.in_(src_ids))
+                .where(*period_conds)
             )
         ).scalar() or 0
 
@@ -235,6 +244,7 @@ async def reviews_for_other(
     src_ids = inv.source_ids or []
     if not src_ids:
         return {"category": {"id": "other", "name": "Other", "description": None}, "reviews": []}
+    period_conds = periods.conditions(periods.bounds_of(inv))
 
     # Reviews tagged on this card's Top 10 — anything in scope that isn't
     # in this set is "Other". Built per-call because the categories change
@@ -254,6 +264,7 @@ async def reviews_for_other(
         select(Review, Analysis)
         .join(Analysis, Analysis.review_id == Review.id)
         .where(Review.source_id.in_(src_ids))
+        .where(*period_conds)
         .where(~Review.id.in_(tagged_review_ids_subq))
     )
     sentiment_filter = sentiment
@@ -290,6 +301,7 @@ async def reviews_for_other(
             select(Review)
             .outerjoin(Analysis, Analysis.review_id == Review.id)
             .where(Review.source_id.in_(src_ids))
+            .where(*period_conds)
             .where(Analysis.id.is_(None))
             .order_by(Review.collected_at.desc())
             .limit(remaining)
@@ -339,6 +351,7 @@ async def reviews_for_auto_category(
         )
         .join(Analysis, Analysis.review_id == Review.id)
         .where(ReviewAutoCategoryLink.c.auto_category_id == cat_id)
+        .where(*periods.conditions(await periods.bounds_of_id(session, cat.investigation_id)))
     )
     if sentiment:
         try:

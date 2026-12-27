@@ -48,6 +48,7 @@ from app.models import (
     Sentiment,
     ThemeSnapshot,
 )
+from app.services import periods
 from app.services.stats import _descendants_of, _normalize_ids
 
 SAMPLE_SIZE = 100
@@ -228,12 +229,16 @@ async def extract_themes(
     force: bool = False,
     auto_category_ids: Optional[Sequence[int]] = None,
     prefer_auto_labels: bool = False,
+    period: periods.Bounds = periods.NO_PERIOD,
 ) -> dict:
     # prefer_auto_labels is encoded into the cache key so an auto-mode
     # render and a manual-mode render of the same scope don't collide.
+    # Same for the review-date window of a period card.
     key = _cache_key(
         sentiment, source_ids, root_ids, summary_lang, auto_category_ids
     ) + ("|au" if prefer_auto_labels else "|mn")
+    if periods.has_period(period):
+        key += "|p:" + periods.key(period)
     if not force:
         cached = _get_cached(key)
         if cached:
@@ -286,6 +291,7 @@ async def extract_themes(
         stmt = stmt.where(Analysis.category_id.in_(cat_filter))
     if auto_ids:
         stmt = stmt.where(ReviewAutoCategoryLink.c.auto_category_id.in_(auto_ids))
+    stmt = periods.apply(stmt, period)
     stmt = stmt.order_by(Review.collected_at.desc()).limit(SAMPLE_SIZE)
     rows = (await session.execute(stmt)).all()
 
@@ -446,6 +452,7 @@ async def autogen_theme_snapshots(
                     force=True,
                     auto_category_ids=ac_ids or None,
                     prefer_auto_labels=prefer_auto,
+                    period=periods.bounds_of(inv),
                 )
             except Exception:
                 continue

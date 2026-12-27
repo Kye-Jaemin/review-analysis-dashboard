@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -11,7 +11,8 @@ from app.db import Base
 
 class Investigation(Base):
     """A named (source_ids, root_ids) filter combination that the user can
-    click on the dashboard to scope every panel to that subset."""
+    click on the dashboard to scope every panel to that subset, optionally
+    narrowed to a review-date window."""
 
     __tablename__ = "investigations"
 
@@ -31,6 +32,12 @@ class Investigation(Base):
     # the user flips "Show hidden" on. Drag-reorder and analysis still
     # work on hidden cards — this is purely a display flag.
     hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Optional review-date window (both days inclusive, either side open).
+    # When set, every dashboard panel for this card only counts reviews
+    # posted inside it — see app/services/periods.py. NULL/NULL is the
+    # original "every review of these sources" card.
+    date_from: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    date_to: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow

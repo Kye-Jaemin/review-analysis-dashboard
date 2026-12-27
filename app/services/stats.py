@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models import Analysis, Category, ReviewManualCategoryLink, Review, Source
+from app.services import periods
 
 SENTIMENT_ORDER = ["very_negative", "negative", "neutral", "positive", "very_positive"]
 
@@ -48,6 +49,7 @@ def _apply_review_filter(
     stmt: Select,
     source_ids: Optional[list[int]],
     category_ids: Optional[set[int]],
+    period: periods.Bounds = periods.NO_PERIOD,
 ) -> Select:
     """For Review-rooted queries. When a category filter is present, restrict
     to reviews whose Analysis falls in the selected subtree (join on Analysis)."""
@@ -55,19 +57,22 @@ def _apply_review_filter(
         stmt = _join_analysis_to_review(stmt).where(Analysis.category_id.in_(category_ids))
     if source_ids:
         stmt = stmt.where(Review.source_id.in_(source_ids))
-    return stmt
+    return periods.apply(stmt, period)
 
 
 def _apply_analysis_filter(
     stmt: Select,
     source_ids: Optional[list[int]],
     category_ids: Optional[set[int]],
+    period: periods.Bounds = periods.NO_PERIOD,
 ) -> Select:
-    """For Analysis-rooted queries. Joins Review only when needed (source filter)."""
-    if source_ids:
-        stmt = stmt.join(Review, Review.id == Analysis.review_id).where(
-            Review.source_id.in_(source_ids)
-        )
+    """For Analysis-rooted queries. Joins Review only when needed (source
+    or period filter)."""
+    if source_ids or periods.has_period(period):
+        stmt = stmt.join(Review, Review.id == Analysis.review_id)
+        if source_ids:
+            stmt = stmt.where(Review.source_id.in_(source_ids))
+        stmt = periods.apply(stmt, period)
     if category_ids is not None:
         stmt = stmt.where(Analysis.category_id.in_(category_ids))
     return stmt
@@ -81,6 +86,8 @@ async def summary(
 ) -> dict:
     src_ids = _normalize_ids(source_ids)
     selected_roots = _normalize_ids(root_ids)
+    # A card saved with a review-date window narrows every number below.
+    period = await periods.bounds_of_id(session, investigation_id)
 
     # Load all categories — needed for tree rollup and to build descendant sets.
     all_cats = (await session.execute(select(Category))).scalars().all()
@@ -119,20 +126,20 @@ async def summary(
     # review_count from source_ids only; the dashboard's "총 리뷰" should
     # match it, not silently disagree.
     total = (
-        await session.execute(_apply_review_filter(select(func.count(Review.id)), src_ids, None))
+        await session.execute(_apply_review_filter(select(func.count(Review.id)), src_ids, None, period))
     ).scalar() or 0
     avg_rating = (
-        await session.execute(_apply_review_filter(select(func.avg(Review.rating)), src_ids, None))
+        await session.execute(_apply_review_filter(select(func.avg(Review.rating)), src_ids, None, period))
     ).scalar()
     last_collected = (
         await session.execute(
-            _apply_review_filter(select(func.max(Review.collected_at)), src_ids, None)
+            _apply_review_filter(select(func.max(Review.collected_at)), src_ids, None, period)
         )
     ).scalar()
 
     avg_sentiment = (
         await session.execute(
-            _apply_analysis_filter(select(func.avg(Analysis.sentiment_score)), src_ids, None)
+            _apply_analysis_filter(select(func.avg(Analysis.sentiment_score)), src_ids, None, period)
         )
     ).scalar()
     analyzed_total = (
@@ -141,13 +148,14 @@ async def summary(
                 select(func.count(Analysis.id)).where(Analysis.sentiment.is_not(None)),
                 src_ids,
                 None,
+                period,
             )
         )
     ).scalar() or 0
 
     sent_dist: dict[str, int] = {s: 0 for s in SENTIMENT_ORDER}
     sent_stmt = select(Analysis.sentiment, func.count(Analysis.id)).group_by(Analysis.sentiment)
-    sent_stmt = _apply_analysis_filter(sent_stmt, src_ids, None)
+    sent_stmt = _apply_analysis_filter(sent_stmt, src_ids, None, period)
     for sent, c in (await session.execute(sent_stmt)).all():
         if sent is None:
             continue
@@ -171,6 +179,7 @@ async def summary(
     )
     if src_ids:
         by_source_stmt = by_source_stmt.where(Source.id.in_(src_ids))
+    by_source_stmt = periods.apply(by_source_stmt, period)
     by_source = [
         {
             "id": sid,
@@ -209,10 +218,11 @@ async def summary(
             .group_by(Category.id, Category.path, Analysis.sentiment)
             .order_by(Category.path)
         )
-        if src_ids:
-            by_cat_stmt = by_cat_stmt.join(Review, Review.id == link.c.review_id).where(
-                Review.source_id.in_(src_ids)
-            )
+        if src_ids or periods.has_period(period):
+            by_cat_stmt = by_cat_stmt.join(Review, Review.id == link.c.review_id)
+            if src_ids:
+                by_cat_stmt = by_cat_stmt.where(Review.source_id.in_(src_ids))
+            by_cat_stmt = periods.apply(by_cat_stmt, period)
     else:
         by_cat_stmt = (
             select(Category.id, Category.path, Analysis.sentiment, func.count(Analysis.id))
@@ -242,10 +252,11 @@ async def summary(
             .where(Analysis.sentiment.is_not(None))
             .group_by(link.c.category_id, Analysis.sentiment)
         )
-        if src_ids:
-            by_root_stmt = by_root_stmt.join(Review, Review.id == link.c.review_id).where(
-                Review.source_id.in_(src_ids)
-            )
+        if src_ids or periods.has_period(period):
+            by_root_stmt = by_root_stmt.join(Review, Review.id == link.c.review_id)
+            if src_ids:
+                by_root_stmt = by_root_stmt.where(Review.source_id.in_(src_ids))
+            by_root_stmt = periods.apply(by_root_stmt, period)
     else:
         by_root_stmt = (
             select(Analysis.category_id, Analysis.sentiment, func.count(Analysis.id))
@@ -279,7 +290,7 @@ async def summary(
         .order_by(Review.collected_at.desc())
         .limit(10)
     )
-    recent_stmt = _apply_review_filter(recent_stmt, src_ids, None)
+    recent_stmt = _apply_review_filter(recent_stmt, src_ids, None, period)
     recent_rows = (await session.execute(recent_stmt)).scalars().all()
     recent = []
     for r in recent_rows:
@@ -331,6 +342,7 @@ async def trend(
     period: str = "week",
     source_ids: Optional[Sequence[int]] = None,
     root_ids: Optional[Sequence[int]] = None,
+    investigation_id: Optional[int] = None,
 ) -> dict:
     # Trend follows the scope (source_ids) only. Filtering the time series
     # by manual category would zero out the chart for cards whose roots
@@ -346,6 +358,7 @@ async def trend(
     )
     if src_ids:
         stmt = stmt.where(Review.source_id.in_(src_ids))
+    stmt = periods.apply(stmt, await periods.bounds_of_id(session, investigation_id))
     rows = (await session.execute(stmt)).all()
 
     buckets: dict[str, dict] = {}

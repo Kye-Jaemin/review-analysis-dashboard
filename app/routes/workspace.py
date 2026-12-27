@@ -11,7 +11,7 @@ work as a file" workflow viable:
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import RedirectResponse, Response
@@ -63,6 +63,7 @@ SNAPSHOT_COLS = [
 ]
 INVESTIGATION_COLS = [
     "id", "label", "description", "source_ids", "root_ids",
+    "date_from", "date_to",
     "display_order", "hidden", "created_at", "updated_at",
 ]
 VENDOR_CATEGORY_COLS = [
@@ -72,7 +73,7 @@ VENDOR_CATEGORY_COLS = [
 
 
 def _serialize(v):
-    if isinstance(v, datetime):
+    if isinstance(v, (datetime, date)):
         return v.isoformat()
     if hasattr(v, "value"):
         return v.value
@@ -81,6 +82,16 @@ def _serialize(v):
 
 def _dump(obj, cols):
     return {c: _serialize(getattr(obj, c)) for c in cols}
+
+
+def _parse_date(s):
+    """'YYYY-MM-DD' -> date; None when missing or unusable."""
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(str(s)[:10])
+    except Exception:
+        return None
 
 
 def _parse_dt(s):
@@ -299,6 +310,9 @@ async def import_workspace(
                 description=row.get("description"),
                 source_ids=row.get("source_ids") or [],
                 root_ids=row.get("root_ids") or [],
+                # Review-date window of a period card (absent in older exports).
+                date_from=_parse_date(row.get("date_from")),
+                date_to=_parse_date(row.get("date_to")),
                 display_order=int(row.get("display_order") or 0),
                 hidden=bool(row.get("hidden") or False),
                 created_at=_parse_dt(row.get("created_at")) or now,

@@ -9,6 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.db import get_session
 from app.models import Analysis, Category, Investigation, Review, Sentiment, Source
+from app.services import periods
 from app.services.stats import _descendants_of
 from app.services.stats import summary as stats_summary
 from app.services.stats import trend as stats_trend
@@ -53,8 +54,11 @@ def _build_filter_query(
     q: Optional[str],
     inv_source_ids: Optional[set[int]] = None,
     inv_category_ids: Optional[set[int]] = None,
+    inv: Optional[Investigation] = None,
 ):
     stmt = select(Review).join(Source, Source.id == Review.source_id)
+    # A card saved with a review-date window only lists reviews inside it.
+    stmt = periods.apply(stmt, periods.bounds_of(inv))
     if source_id:
         stmt = stmt.where(Review.source_id == source_id)
     # `is not None` (not truthy) so an explicit empty set — a vendor
@@ -146,7 +150,7 @@ async def list_reviews(
     )
     if active_vc is not None:
         inv_id = None
-        inv_src, inv_cat = cat_src_ids, None
+        inv_src, inv_cat, _active_inv = cat_src_ids, None, None
     else:
         inv_id = _parse_int(investigation_id)
         inv_src, inv_cat, _active_inv = await _resolve_investigation(session, inv_id)
@@ -154,7 +158,7 @@ async def list_reviews(
     base_stmt = _build_filter_query(
         source_id=source_id_i, category_id=category_id_i, sentiment=sentiment,
         from_date=from_date, to_date=to_date, q=q,
-        inv_source_ids=inv_src, inv_category_ids=inv_cat,
+        inv_source_ids=inv_src, inv_category_ids=inv_cat, inv=_active_inv,
     )
 
     total = (
@@ -303,10 +307,16 @@ async def api_stats_trend(
     period: str = "week",
     source_ids: List[str] = Query(default_factory=list),
     root_ids: List[str] = Query(default_factory=list),
+    investigation_id: Optional[str] = Query(None),
     session: AsyncSession = Depends(get_session),
 ):
     s_ids = [v for v in (_parse_int(s) for s in source_ids) if v is not None]
     r_ids = [v for v in (_parse_int(s) for s in root_ids) if v is not None]
     return await stats_trend(
-        session, mode=mode, period=period, source_ids=s_ids or None, root_ids=r_ids or None
+        session,
+        mode=mode,
+        period=period,
+        source_ids=s_ids or None,
+        root_ids=r_ids or None,
+        investigation_id=_parse_int(investigation_id),
     )
