@@ -950,6 +950,14 @@ function _showOnly(which) {
   }
 }
 
+// "HTTP 503" alone says nothing: add what the server answered (e.g. that the
+// AI reply was cut off), so the cause is visible on the spot.
+async function _httpError(res) {
+  let detail = '';
+  try { detail = String((await res.json()).detail || ''); } catch (_) {}
+  return 'HTTP ' + res.status + (detail ? ' — ' + detail.slice(0, 300) : '');
+}
+
 function _showError(msg) {
   document.getElementById('reasons-error').textContent = msg;
   _showOnly('reasons-error');
@@ -990,7 +998,7 @@ async function fetchFreshReasons(force) {
   if (_VENDOR_CATEGORY_ID) params.append('vendor_category_id', _VENDOR_CATEGORY_ID);
   try {
     const res = await fetch('/api/vendor-reasons?' + params.toString());
-    if (!res.ok) { _showError('HTTP ' + res.status); return; }
+    if (!res.ok) { _showError(await _httpError(res)); return; }
     const data = await res.json();
     if (data.error) {
       _showError(data.error === 'vendor or category not found'
@@ -1010,7 +1018,7 @@ async function loadSavedReasons(cardId) {
   _updateFooter(true, false);
   try {
     const res = await fetch('/api/vendor-reason-cards/' + cardId);
-    if (!res.ok) { _showError('HTTP ' + res.status); return; }
+    if (!res.ok) { _showError(await _httpError(res)); return; }
     const data = await res.json();
     _reasonsState.savedCardId = data.id;
     _reasonsState.result = {
@@ -1314,7 +1322,7 @@ async function reasonsReanalyze() {
     const _rq = '/api/vendor-reason-cards/' + _reasonsState.savedCardId + '/reanalyze?summary_lang={{ lang }}' + (_m ? '&model=' + encodeURIComponent(_m) : '')
       + (_VENDOR_CATEGORY_ID ? '&vendor_category_id=' + _VENDOR_CATEGORY_ID : '');
     const res = await fetch(_rq, { method: 'POST' });
-    if (!res.ok) { _showError('HTTP ' + res.status); return; }
+    if (!res.ok) { _showError(await _httpError(res)); return; }
     const data = await res.json();
     _reasonsState.result = {
       vendor_key: data.vendor_key,

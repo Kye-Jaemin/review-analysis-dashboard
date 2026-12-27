@@ -20,6 +20,7 @@ competitive service and the themes mindmap.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from datetime import datetime
@@ -45,6 +46,8 @@ from app.services.vendors import (
     period_clause,
 )
 
+logger = logging.getLogger(__name__)
+
 
 # Effectively the FULL set of reviews for this (vendor, cat, band)
 # triple. Positive-only or negative-only slices for a single category
@@ -68,12 +71,42 @@ SNIPPET_CHARS = 250
 # reason in real review text without making the modal scroll forever.
 EXAMPLES_PER_REASON = 3
 
-# Default Claude budget for the reasons call. Bumped from 2048 to 4096
-# so the LLM has headroom for the longer example quotes that surface
-# when more reviews are available (we now pass effectively all reviews,
-# not a 100-row sample). Output is still small (4–6 reasons × short
-# fields) so this is purely defensive.
+# Output budget for the reasons call. The answer is NOT small: besides
+# 4–6 reasons with quotes it lists the number of every review it was
+# given (review_ids), so it grows with the sample. A flat 4096 cut the
+# JSON off mid-array from roughly 250 reviews up, which surfaced as
+# "failed to parse LLM JSON" -> HTTP 503 on exactly the busy categories.
+# The budget now scales with the sample (see _output_budget). It is only
+# a ceiling — unused tokens cost nothing — and stays far below the 64K
+# output limit of the smallest allowed model.
 LLM_MAX_TOKENS = 4096
+LLM_TOKENS_PER_REVIEW = 8
+LLM_MAX_TOKENS_CEILING = 32000
+
+
+def _output_budget(sample_size: int) -> int:
+    return min(LLM_MAX_TOKENS_CEILING, LLM_MAX_TOKENS + LLM_TOKENS_PER_REVIEW * sample_size)
+
+
+async def _complete(*, model: str, max_tokens: int, system: str, user_msg: str) -> tuple[str, Optional[str]]:
+    """One Claude call -> (text, stop_reason).
+
+    Streamed, with the SDK assembling the final message: an answer that
+    lists hundreds of review numbers takes a while to generate, and a
+    streamed request does not sit idle long enough to be dropped."""
+    from anthropic import AsyncAnthropic
+
+    client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+    async with client.messages.stream(
+        model=model,
+        max_tokens=max_tokens,
+        temperature=0.0,
+        system=system,
+        messages=[{"role": "user", "content": user_msg}],
+    ) as stream:
+        resp = await stream.get_final_message()
+    text = "".join(getattr(b, "text", "") for b in resp.content)
+    return text, resp.stop_reason
 
 # In-memory cache: same (vendor, category, band, lang) → result.
 # 30-min TTL so re-clicks within a session don't burn LLM, but Render
@@ -277,7 +310,6 @@ async def _call_claude(
     (no count override yet — caller handles that)."""
     if not settings.ANTHROPIC_API_KEY:
         raise RuntimeError("ANTHROPIC_API_KEY is not set")
-    from anthropic import AsyncAnthropic
 
     lang_label = {"ko": "Korean", "en": "English"}.get(summary_lang, "English")
     polarity = "POSITIVE (praise / what's working)" if band == "positive" else "NEGATIVE (complaints / what's broken)"
@@ -369,6 +401,7 @@ async def _call_claude(
         f"                the input) for the N reviews whose PRIMARY\n"
         f"                reason is this. The length MUST equal `count`.\n"
         f"                Every ID must come from the input — never invent.\n"
+        f"                Write the array on ONE line, comma-separated.\n"
         f"  Order reasons by count DESC. Skip vague catch-all reasons\n"
         f"  (\"users liked it\", \"it works\") — reasons must be SUBSTANTIVE\n"
         f"  and DISTINCT.\n\n"
@@ -391,22 +424,42 @@ async def _call_claude(
         f'                        "review_ids": [<int>, ...]}}\n'
         f"}}"
     )
+    # The model sees the reviews numbered 1..N, not their database ids: it
+    # has to write every number back, and "[17]" costs a fraction of the
+    # output tokens "[70428]" does. `by_number` turns them back into ids.
+    by_number = {n: r["id"] for n, r in enumerate(sample, start=1)}
     user_msg = "Reviews:\n" + "\n".join(
-        f"[{r['id']}] (★{r['rating'] or '-'}) {r['snippet']}" for r in sample
+        f"[{n}] (★{r['rating'] or '-'}) {r['snippet']}"
+        for n, r in enumerate(sample, start=1)
     )
 
-    client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
-    resp = await client.messages.create(
+    def _ids(raw) -> list[int]:
+        return [by_number[n] for n in _parse_review_ids(raw) if n in by_number]
+
+    raw_text, stop_reason = await _complete(
         model=model,
-        max_tokens=LLM_MAX_TOKENS,
-        temperature=0.0,
+        max_tokens=_output_budget(len(sample)),
         system=system,
-        messages=[{"role": "user", "content": user_msg}],
+        user_msg=user_msg,
     )
-    text = _strip_fences("".join(getattr(b, "text", "") for b in resp.content))
+    if stop_reason == "max_tokens":
+        # Cut off mid-answer: whatever JSON is there is incomplete, and
+        # parsing it would only report a confusing syntax error.
+        logger.warning(
+            "reasons call hit the output limit: model=%s reviews=%d max_tokens=%d",
+            model, len(sample), _output_budget(len(sample)),
+        )
+        raise RuntimeError(
+            f"the AI answer was cut off at the output limit ({len(sample)} reviews); try again"
+        )
+    text = _strip_fences(raw_text)
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as e:
+        logger.warning(
+            "reasons call returned unparseable JSON: model=%s reviews=%d stop=%s error=%s",
+            model, len(sample), stop_reason, e,
+        )
         raise RuntimeError(f"failed to parse LLM JSON: {e}; raw={text[:200]!r}")
     # Reasons
     raw = parsed.get("reasons") or []
@@ -431,7 +484,7 @@ async def _call_claude(
                     ex = str(e).strip()
                     if ex:
                         examples.append(ex[:120])
-            review_ids = _parse_review_ids(item.get("review_ids"))
+            review_ids = _ids(item.get("review_ids"))
             reasons_out.append({
                 "reason": reason[:120],
                 "count": max(0, count),
@@ -455,7 +508,7 @@ async def _call_claude(
                 ex = str(e).strip()
                 if ex:
                     simple_out["examples"].append(ex[:120])
-        simple_out["review_ids"] = _parse_review_ids(sr_raw.get("review_ids"))
+        simple_out["review_ids"] = _ids(sr_raw.get("review_ids"))
 
     return {"reasons": reasons_out, "simple_responses": simple_out}
 
