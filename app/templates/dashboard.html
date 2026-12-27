@@ -19,9 +19,9 @@
   </div>
   <div class="text-xs text-gray-500 mb-2">
     {% if lang == 'ko' %}
-      여러 조사 카드를 하나의 카테고리(예: 헬스)로 묶으면, 업체 강/약점 분석을 그 카테고리에 속한 업체로만 좁혀 볼 수 있습니다. 카테고리를 클릭하면 아래 조사 카드도 그 카테고리 것만 보입니다.
+      여러 조사 카드를 하나의 카테고리(예: 헬스)로 묶으면, 업체 강/약점 분석을 그 카테고리에 속한 업체로만 좁혀 볼 수 있습니다. 카테고리를 클릭하면 아래 조사 카드도 그 카테고리 것만 보이고, "미분류"를 클릭하면 어느 카테고리에도 넣지 않은 카드만 보입니다.
     {% else %}
-      Group multiple investigation cards into a category (e.g. Health) to scope vendor strengths/weaknesses analysis to just those vendors. Click a category to show only its investigation cards below.
+      Group multiple investigation cards into a category (e.g. Health) to scope vendor strengths/weaknesses analysis to just those vendors. Click a category to show only its investigation cards below, or "Uncategorized" for the cards that are in no category.
     {% endif %}
   </div>
   <div id="vendor-categories-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 stagger">
@@ -862,6 +862,7 @@ function renderInvestigations(items) {
   const clearBtn = document.getElementById('investigations-clear-btn');
   const stackCtl = document.getElementById('investigations-stack-control');
   const allCount = items.length;
+  _syncUncategorizedTile();
   const vcFilter = _activeVcFilter();
   if (vcFilter) {
     const members = new Set(vcFilter.investigation_ids || []);
@@ -1246,9 +1247,34 @@ function _persistVcFilter() {
 // that no longer exists (deleted elsewhere) is dropped.
 function _activeVcFilter() {
   if (_vcFilterId == null || !_vcLoaded) return null;
+  if (_vcFilterId === VC_UNCATEGORIZED) {
+    // Only meaningful while there are categories to be left out of.
+    if (!_lastVendorCategories.length) { _vcFilterId = null; _persistVcFilter(); return null; }
+    return {
+      id: VC_UNCATEGORIZED,
+      label: _DASH_LANG === 'ko' ? '미분류' : 'Uncategorized',
+      investigation_ids: _uncategorizedInvestigations().map(i => i.id),
+    };
+  }
   const vc = _lastVendorCategories.find(c => c.id === _vcFilterId);
   if (!vc) { _vcFilterId = null; _persistVcFilter(); return null; }
   return vc;
+}
+// Pseudo-category id for "cards that belong to no category". Real ids
+// start at 1.
+const VC_UNCATEGORIZED = 0;
+function _uncategorizedInvestigations() {
+  const taken = new Set();
+  _lastVendorCategories.forEach(c => (c.investigation_ids || []).forEach(id => taken.add(id)));
+  return (_lastInvestigations || []).filter(i => !taken.has(i.id));
+}
+// The "미분류" tile's count comes from the investigation list, which loads
+// separately from the categories: redraw the tiles when that count moves.
+let _vcUncatShown = null;
+function _syncUncategorizedTile() {
+  if (!_vcLoaded) return;
+  const n = _lastVendorCategories.length ? _uncategorizedInvestigations().length : 0;
+  if (n !== _vcUncatShown) renderVendorCategories(_lastVendorCategories);
 }
 function setVendorCategoryFilter(vcId) {
   _vcFilterId = (vcId == null || vcId === _vcFilterId) ? null : vcId;
@@ -1302,6 +1328,7 @@ function renderVendorCategories(categories) {
   const grid = document.getElementById('vendor-categories-grid');
   if (!grid) return;
   if (!categories.length) {
+    _vcUncatShown = 0;
     grid.innerHTML = `<div class="col-span-full text-sm text-gray-400 py-4 text-center">` +
       (_DASH_LANG === 'ko'
         ? '아직 카테고리가 없습니다. "+ 새 카테고리"로 조사 카드를 묶어보세요.'
@@ -1309,6 +1336,22 @@ function renderVendorCategories(categories) {
       `</div>`;
     return;
   }
+  // "미분류": the cards no category has picked, so they can be looked at
+  // on their own instead of only in the full list.
+  const uncat = _uncategorizedInvestigations();
+  _vcUncatShown = uncat.length;
+  const uncatSelected = _vcFilterId === VC_UNCATEGORIZED;
+  const uncatTile = (uncat.length || uncatSelected) ? `
+      <div data-vc-id="${VC_UNCATEGORIZED}" onclick="setVendorCategoryFilter(${VC_UNCATEGORIZED})"
+           title="${_DASH_LANG === 'ko' ? '어느 카테고리에도 넣지 않은 조사 카드만 표시합니다' : 'Show only the investigation cards that are in no category'}"
+           class="border border-dashed rounded p-3 flex flex-col gap-1 cursor-pointer ${uncatSelected ? 'border-blue-500 bg-blue-50' : 'border-gray-300 bg-gray-50 hover:border-blue-300'}">
+        <div class="flex items-center gap-1.5">
+          <div class="font-semibold text-sm text-gray-700">${_DASH_LANG === 'ko' ? '미분류' : 'Uncategorized'}</div>
+          ${uncatSelected ? `<span class="text-[10px] bg-blue-600 text-white px-1.5 py-0.5 rounded shrink-0">${_DASH_LANG === 'ko' ? '선택됨' : 'Selected'}</span>` : ''}
+        </div>
+        <div class="text-[11px] text-gray-500">${_DASH_LANG === 'ko' ? `조사 카드 ${uncat.length}개` : `${uncat.length} cards`}</div>
+        <div class="text-[11px] text-gray-400">${_DASH_LANG === 'ko' ? '어느 카테고리에도 속하지 않은 조사 카드' : 'Investigation cards that are in no category'}</div>
+      </div>` : '';
   grid.innerHTML = categories.map(vc => {
     const expanded = _vcExpanded.has(vc.id);
     const countText = _DASH_LANG === 'ko'
@@ -1362,7 +1405,7 @@ function renderVendorCategories(categories) {
           <button type="button" onclick="event.stopPropagation(); deleteVendorCategory(${vc.id})" class="text-[11px] text-red-600 hover:underline">🗑️ ${deleteLabel}</button>
         </div>
       </div>`;
-  }).join('');
+  }).join('') + uncatTile;
 }
 
 let _vcModalEditingId = null;
