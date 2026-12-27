@@ -77,13 +77,17 @@ EXAMPLES_PER_REASON = 3
 #   2. calls that file every review under one of those reasons, a chunk of
 #      reviews each, answering one short line per review.
 # It used to be a single call that also wrote out the id of every review
-# per reason, as one JSON document. That answer grew with the sample, and
-# in production it also ran into the output limit for samples as small as
-# 137 reviews — far more output than the ids need, so the model was
-# presumably running on (the text itself was not logged). A cut-off JSON
-# document is worthless, and the endpoint answered 503. Step 2's answers
-# are read line by line instead: one that stops early or runs on loses a
-# few lines, not the whole result.
+# per reason, as one JSON document, and the endpoint answered 503 whenever
+# that document came back cut off at the output limit — for 137 reviews
+# as readily as for 423. What production logs showed once the answer was
+# logged: asked for 4–6 reasons, the model sometimes does not stop there
+# and lists reason after reason until the limit. So nothing here depends
+# on an answer being complete:
+#   - step 1 is stopped after MAX_REASONS reasons (a stop sequence on the
+#     reason numbering), and from an answer that was cut off anyway every
+#     finished reason is kept (_loose_reasons);
+#   - step 2's answers are read line by line: one that stops early or runs
+#     on loses a few lines, not the whole result.
 LLM_MAX_TOKENS = 4096            # step 1 output ceiling
 CLASSIFY_CHUNK = 120             # reviews per step-2 call
 CLASSIFY_CONCURRENCY = 4         # step-2 calls in flight at once
@@ -95,12 +99,62 @@ MAX_UNFILED_SHARE = 0.2
 MAX_UNFILED_FREE = 3
 
 _REASON_LETTERS = "ABCDEFGH"
+MAX_REASONS = len(_REASON_LETTERS)
 _NO_REASON = "X"
 # "12 B", "[12] B", "12: b", "12. B", "12 - B", "12) (B)", "12 B (pricing)"
 _LABEL_LINE = re.compile(r"^\s*\[?(\d+)\]?\s*[:.)\-–—]*\s*\(?([A-Za-z])(?![A-Za-z])")
 
 
-async def _complete(*, model: str, max_tokens: int, system: str, user_msg: str) -> tuple[str, Optional[str]]:
+def _loose_reasons(text: str) -> tuple[list, dict, bool]:
+    """Read a step-1 answer that may stop mid-document.
+
+    -> (reason objects, simple_responses object, whether it was complete).
+    From a cut-off answer, every reason object that was finished is kept."""
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError:
+        doc = None
+    if isinstance(doc, dict):
+        reasons, simple = doc.get("reasons"), doc.get("simple_responses")
+        return (
+            reasons if isinstance(reasons, list) else [],
+            simple if isinstance(simple, dict) else {},
+            True,
+        )
+    decoder = json.JSONDecoder()
+
+    def after(key: str, opener: str) -> int:
+        at = text.find(f'"{key}"')
+        return text.find(opener, at) if at >= 0 else -1
+
+    simple: dict = {}
+    at = after("simple_responses", "{")
+    if at >= 0:
+        try:
+            obj, _ = decoder.raw_decode(text, at)
+            simple = obj if isinstance(obj, dict) else {}
+        except json.JSONDecodeError:
+            pass
+    reasons: list = []
+    at = after("reasons", "[")
+    if at >= 0:
+        at += 1
+        while True:
+            at = re.compile(r"[\s,]*").match(text, at).end()
+            if at >= len(text) or text[at] != "{":
+                break
+            try:
+                obj, at = decoder.raw_decode(text, at)
+            except json.JSONDecodeError:
+                break
+            reasons.append(obj)
+    return reasons, simple, False
+
+
+async def _complete(
+    *, model: str, max_tokens: int, system: str, user_msg: str,
+    stop_sequences: Optional[list[str]] = None,
+) -> tuple[str, Optional[str]]:
     """One Claude call -> (text, stop_reason).
 
     Streamed, with the SDK assembling the final message, so a slow answer
@@ -116,6 +170,7 @@ async def _complete(*, model: str, max_tokens: int, system: str, user_msg: str) 
             temperature=0.0,
             system=system,
             messages=[{"role": "user", "content": user_msg}],
+            **({"stop_sequences": stop_sequences} if stop_sequences else {}),
         ) as stream:
             resp = await stream.get_final_message()
     except anthropic.RateLimitError as e:
@@ -454,28 +509,32 @@ async def _call_claude(
         f"  bucket, NOT to the main reasons list. The user explicitly\n"
         f"  wants to see causal mechanisms, with outcome-only reviews\n"
         f"  surfaced separately as a meta signal.\n\n"
+        f"For simple_responses:\n"
+        f"  - examples: 3–5 SHORT (<60 chars) representative quotes from\n"
+        f"              reviews that only stated the outcome or gave generic\n"
+        f"              {sub_polarity} feedback without explaining why.\n\n"
         f"For the main reasons:\n"
-        f"  Identify 4–6 distinct CAUSAL REASONS the users gave for their\n"
-        f"  {sub_polarity} feedback. For each reason:\n"
+        f"  Identify the 4–6 MOST COMMON distinct CAUSAL REASONS the users\n"
+        f"  gave for their {sub_polarity} feedback — NEVER more than 6.\n"
+        f"  Merge closely related points into one reason. A point made by\n"
+        f"  only one or two reviews is NOT a reason: leave it out.\n"
+        f"  For each reason:\n"
+        f"  - n: 1, 2, 3, … in order\n"
         f"  - reason: short label in {lang_label} (3–8 words, NOUN PHRASE,\n"
         f"            describe the CAUSAL MECHANISM, not the outcome)\n"
         f"  - examples: 2–3 SHORT (<60 chars) representative quotes,\n"
         f"              preserve the original review language.\n"
         f"  Order reasons from the most to the least common. Skip vague\n"
         f"  catch-all reasons (\"users liked it\", \"it works\") — reasons\n"
-        f"  must be SUBSTANTIVE and DISTINCT: every review will later be\n"
-        f"  filed under exactly one of them.\n\n"
-        f"For simple_responses:\n"
-        f"  - examples: 3–5 SHORT (<60 chars) representative quotes from\n"
-        f"              reviews that only stated the outcome or gave generic\n"
-        f"              {sub_polarity} feedback without explaining why.\n\n"
+        f"  must be SUBSTANTIVE and DISTINCT.\n\n"
         f"Do NOT list review numbers or counts.\n\n"
-        f"Output JSON only, no prose, no markdown fences:\n"
+        f"Output JSON only, no prose, no markdown fences, in this order:\n"
         f"{{\n"
+        f'  "simple_responses": {{"examples": ["..."]}},\n'
         f'  "reasons": [\n'
-        f'    {{"reason": "...", "examples": ["..."]}}\n'
-        f"  ],\n"
-        f'  "simple_responses": {{"examples": ["..."]}}\n'
+        f'    {{"n": 1, "reason": "...", "examples": ["..."]}},\n'
+        f'    {{"n": 2, "reason": "...", "examples": ["..."]}}\n'
+        f"  ]\n"
         f"}}"
     )
     # Reviews are shown numbered 1..N rather than by database id: short
@@ -487,33 +546,34 @@ async def _call_claude(
             f"[{n}] (★{r['rating'] or '-'}) {r['snippet']}" for n, r in rows
         )
 
+    # The model is told to stop at 6 reasons and sometimes keeps going: the
+    # stop sequences end the answer where reason MAX_REASONS + 1 would begin.
+    nxt = MAX_REASONS + 1
     raw_text, stop_reason = await _complete(
         model=model,
         max_tokens=LLM_MAX_TOKENS,
         system=system,
         user_msg=_review_lines(numbered),
+        stop_sequences=[f'"n": {nxt}', f'"n":{nxt}'],
     )
     text = _strip_fences(raw_text)
+    raw_reasons, raw_simple, complete = _loose_reasons(text)
     if stop_reason == "max_tokens":
-        # Cut off mid-answer: whatever JSON is there is incomplete, and
-        # parsing it would only report a confusing syntax error.
         logger.warning(
-            "reasons step 1 hit the output limit: model=%s reviews=%d head=%r tail=%r",
-            model, len(sample), text[:200], text[-300:],
+            "reasons step 1 hit the output limit: model=%s reviews=%d kept=%d head=%r tail=%r",
+            model, len(sample), len(raw_reasons), text[:200], text[-300:],
         )
-        raise RuntimeError(
-            f"the AI answer was cut off at the output limit ({len(sample)} reviews); try again"
-        )
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as e:
+    if not complete and not raw_reasons:
+        # Nothing usable: not one finished reason in the answer.
         logger.warning(
-            "reasons step 1 returned unparseable JSON: model=%s reviews=%d stop=%s error=%s head=%r",
-            model, len(sample), stop_reason, e, text[:200],
+            "reasons step 1 returned nothing usable: model=%s reviews=%d stop=%s head=%r tail=%r",
+            model, len(sample), stop_reason, text[:200], text[-300:],
         )
-        raise RuntimeError(f"failed to parse LLM JSON: {e}; raw={text[:200]!r}")
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"failed to parse LLM JSON: not an object; raw={text[:200]!r}")
+        if stop_reason == "max_tokens":
+            raise RuntimeError(
+                f"the AI answer was cut off at the output limit ({len(sample)} reviews); try again"
+            )
+        raise RuntimeError(f"failed to parse LLM JSON; raw={text[:200]!r}")
 
     def _quotes(raw, limit: int) -> list[str]:
         out: list[str] = []
@@ -524,8 +584,7 @@ async def _call_claude(
         return out
 
     reasons_out: list[dict] = []
-    raw = parsed.get("reasons") or []
-    for item in (raw if isinstance(raw, list) else [])[:len(_REASON_LETTERS)]:
+    for item in raw_reasons[:MAX_REASONS]:
         if not isinstance(item, dict):
             continue
         reason = str(item.get("reason") or "").strip()
@@ -537,10 +596,9 @@ async def _call_claude(
             "examples": _quotes(item.get("examples"), EXAMPLES_PER_REASON),
             "review_ids": [],
         })
-    sr_raw = parsed.get("simple_responses")
     simple_out = {
         "count": 0,
-        "examples": _quotes(sr_raw.get("examples") if isinstance(sr_raw, dict) else None, 5),
+        "examples": _quotes(raw_simple.get("examples"), 5),
         "review_ids": [],
     }
     if not reasons_out:

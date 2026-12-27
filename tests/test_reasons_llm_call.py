@@ -58,11 +58,11 @@ def llm(monkeypatch):
         "classify": lambda nums: ("\n".join(f"{n} {_by_thirds(n)}" for n in nums), "end_turn"),
     }
 
-    async def fake(*, model, max_tokens, system, user_msg):
+    async def fake(*, model, max_tokens, system, user_msg, stop_sequences=None):
         numbers = [int(n) for n in re.findall(r"^\[(\d+)\]", user_msg, flags=re.M)]
         step = 2 if system.startswith("You file user reviews") else 1
         state["calls"].append({"step": step, "numbers": numbers, "max_tokens": max_tokens,
-                               "system": system, "user_msg": user_msg})
+                               "system": system, "user_msg": user_msg, "stop": stop_sequences})
         await asyncio.sleep(0)
         return state["reasons"] if step == 1 else state["classify"](numbers)
 
@@ -160,8 +160,55 @@ async def test_too_many_unfiled_reviews_is_an_error_not_a_wrong_result(llm):
         await _call(_sample(50))
 
 
+def _many_reasons(n):
+    """A pretty-printed step-1 answer with n reasons, the way the model
+    writes it — as seen in production, where it went on well past 6."""
+    return json.dumps({
+        "simple_responses": {"examples": ["별로예요"]},
+        "reasons": [
+            {"n": i, "reason": f"원인 {i}", "examples": [f"예시 {i}-1", f"예시 {i}-2"]}
+            for i in range(1, n + 1)
+        ],
+    }, ensure_ascii=False, indent=2)
+
+
+@pytest.mark.asyncio
+async def test_step_one_is_stopped_where_a_ninth_reason_would_begin(llm):
+    """With the stop sequence the API ends the answer at `"n": 9`."""
+    full = _many_reasons(30)
+    llm["reasons"] = (full[: full.index('"n": 9')], "stop_sequence")
+    llm["classify"] = lambda nums: ("\n".join(f"{n} {'ABCDEFGH'[n % 8]}" for n in nums), "end_turn")
+    out = await _call(_sample(222))
+
+    assert llm["calls"][0]["stop"] == ['"n": 9', '"n":9']
+    assert sorted(r["reason"] for r in out["reasons"]) == [f"원인 {i}" for i in range(1, 9)]
+    assert sum(r["count"] for r in out["reasons"]) == 222
+    assert out["simple_responses"]["examples"] == ["별로예요"]
+    assert "H. 원인 8" in _step2(llm)[0]["system"] and "원인 9" not in _step2(llm)[0]["system"]
+
+
+@pytest.mark.asyncio
+async def test_a_step_one_cut_off_mid_reason_keeps_the_finished_reasons(llm):
+    """What production did for 222 reviews: reason after reason until the
+    output limit, ending in the middle of one."""
+    full = _many_reasons(30)
+    llm["reasons"] = (full[: full.index("예시 5-2")], "max_tokens")   # mid-way through reason 5
+    out = await _call(_sample(222))
+    assert sorted(r["reason"] for r in out["reasons"]) == ["원인 1", "원인 2"]   # A and B get reviews
+    assert "D. 원인 4" in _step2(llm)[0]["system"] and "원인 5" not in _step2(llm)[0]["system"]
+    assert sum(r["count"] for r in out["reasons"]) + out["simple_responses"]["count"] == 222
+
+
+@pytest.mark.asyncio
+async def test_a_complete_answer_with_too_many_reasons_uses_the_first_eight(llm):
+    llm["reasons"] = ("```json\n" + _many_reasons(12) + "\n```", "end_turn")
+    await _call(_sample(40))
+    assert "H. 원인 8" in _step2(llm)[0]["system"] and "원인 9" not in _step2(llm)[0]["system"]
+
+
 @pytest.mark.asyncio
 async def test_a_cut_off_step_one_is_reported_as_such(llm):
+    """Only when not even one reason was finished."""
     llm["reasons"] = ('{"reasons": [{"reason": "x", "examples": ["a', "max_tokens")
     with pytest.raises(RuntimeError, match="cut off at the output limit"):
         await _call(_sample(300))
